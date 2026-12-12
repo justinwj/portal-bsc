@@ -6,8 +6,8 @@ function browser(fetch) {
   let submit, sequence = 0;
   const status = { textContent: '' }, button = { disabled: false }, navigations = [];
   const form = { elements: { file: { files: [{ name: 'a.txt', size: 3, lastModified: 1 }] }, title: { value: 'Title' }, description: { value: '' }, visibility: {value:'all-members'}, _csrf: { value: 'csrf' } }, querySelector: () => button, addEventListener: (_event, handler) => { submit = handler; } };
-  vm.runInNewContext(readFileSync('public/js/uploads.js', 'utf8'), { document: { getElementById: id => id === 'upload-form' ? form : id === 'upload-status' ? status : null }, crypto: { randomUUID: () => `key-${++sequence}` }, fetch, location: { assign: url => navigations.push(url) }, Error });
-  return { submit: () => submit({ preventDefault() {} }), form, status, navigations };
+  const parse = vm.runInNewContext(readFileSync('public/js/uploads.js', 'utf8') + '\nuploadResponse', { document: { getElementById: id => id === 'upload-form' ? form : id === 'upload-status' ? status : null }, crypto: { randomUUID: () => `key-${++sequence}` }, fetch, location: { assign: url => navigations.push(url) }, Error });
+  return { submit: () => submit({ preventDefault() {} }), form, status, navigations, parse };
 }
 const response = body => ({ ok: true, status: 200, json: async () => body });
 for(const visibility of ['all-members','selected-members','private'])it(`browser submits ${visibility} as durable upload metadata`,async()=>{
@@ -73,11 +73,16 @@ function queueFixture(prior) {
       async reserve(data, key) {
         const id = idFor(key);
         events.push(['reserve', id, data]);
+        if (fail.beforeReserve) { fail.beforeReserve = false; throw Error('intent did not reach the server'); }
         if (!remote.has(id)) remote.set(id, { id, state: 'reserved', offset: 0, data, bytes: [] });
         if (fail.reserve) { fail.reserve = false; throw Error('lost reserve acknowledgement'); }
         return view(remote.get(id));
       },
-      async status(id) { events.push(['status', id]); return view(remote.get(id)); },
+      async status(id, { reservationKey } = {}) {
+        events.push(['status', id, reservationKey]);
+        if (fail.status) return fail.status();
+        return remote.has(id) ? view(remote.get(id)) : browser().parse(statusError(404, 'Upload not found', 'UPLOAD_RESERVATION_ABSENT'));
+      },
       async chunk(id, offset, blob) {
         const row = remote.get(id);
         events.push(['chunk', id, offset, blob.size]);
@@ -220,14 +225,85 @@ it('reconciles an accepted chunk after disconnect and stops on session revocatio
   assert.ok(queue.items.every(item => item.phase === 'complete'));
 });
 
-it('uses the retained key to cancel when the intent receipt was lost', async () => {
-  const { queue, events, fail } = queueFixture();
-  queue.add([sizedFile('first')]);
-  fail.reserve = true;
-  await queue.start();
+const statusError = (status, message, code) => ({
+  ok: false, status, json: async () => ({ statusCode: status, message, code }),
+});
+
+it('removes a never-created reservation after reload on a definitive upload 404', async () => {
+  const initial = queueFixture();
+  initial.queue.add([sizedFile('first')]);
+  initial.fail.beforeReserve = true;
+  await initial.queue.start();
+  assert.equal(initial.queue.items[0].phase, 'pending');
+  assert.equal(initial.shared.remote.size, 0);
+
+  const { queue, events, shared } = queueFixture(initial.shared);
+  const [{ key }] = queue.items;
+  assert.equal(queue.files.size, 0);
+  await queue.cancel(key);
+  assert.equal(queue.items[0].phase, 'cancelled');
   assert.equal(queue.items[0].reservationId, undefined);
+  assert.match(queue.message, /no reservation/i);
+  assert.doesNotMatch(queue.message, /released|cleanup/i);
+  assert.deepEqual(events.map(event => event[0]), ['reserve', 'status']);
+  assert.deepEqual(events[1], ['status', events[0][1], key]);
+  assert.equal(shared.remote.size, 0);
+  queueFixture(shared).queue.remove(key);
+  assert.deepEqual(JSON.parse(shared.saved), []);
+});
+
+for (const [outcome, status] of [
+  ['network failure', async () => { throw Error('Disconnected'); }],
+  ...[401, 403, 429, 500, 503].map(code => [String(code),
+    () => browser().parse(statusError(code, 'Upload not found', 'UPLOAD_RESERVATION_ABSENT'))]),
+  ['unrelated 404', () => browser().parse(statusError(404, 'Route not found'))],
+  ['unconfirmed upload 404', () => browser().parse(statusError(404, 'Upload not found'))],
+  ['non-JSON 404', () => browser().parse({ ok: false, status: 404, json: async () => { throw SyntaxError('Not JSON'); } })],
+]) it('leaves cancellation pending after an uncertain ' + outcome + ' status', async () => {
+  const initial = queueFixture();
+  initial.queue.add([sizedFile('first')]);
+  initial.fail.beforeReserve = true;
+  await initial.queue.start();
+  const { queue, events, fail, shared } = queueFixture(initial.shared);
+  const [{ key }] = queue.items;
+  const saved = shared.saved;
+  fail.status = status;
+  await queue.cancel(key);
+  assert.equal(queue.items[0].phase, 'pending');
+  assert.equal(shared.saved, saved);
+  assert.doesNotMatch(queue.message, /released|cancelled|no reservation/i);
+  assert.throws(() => queue.remove(key), /confirm cancellation/i);
+  assert.deepEqual(events.map(event => event[0]), ['reserve', 'status']);
+});
+
+it('keeps a previously acknowledged reservation pending if status later reports it missing', async () => {
+  const { queue, fail, events } = queueFixture();
+  queue.add([sizedFile('first')]);
+  fail.chunk = true;
+  await queue.start();
+  const [{ key, reservationId }] = queue.items;
+  assert.ok(reservationId);
+  fail.status = () => browser().parse(statusError(404, 'Upload not found', 'UPLOAD_RESERVATION_ABSENT'));
+  await queue.cancel(key);
+  assert.equal(queue.items[0].phase, 'pending');
+  assert.equal(queue.items[0].reservationId, reservationId);
+  assert.deepEqual(events.map(event => event[0]), ['reserve', 'chunk', 'status']);
+  assert.deepEqual(events[2], ['status', reservationId, undefined]);
+});
+
+it('uses the retained key to cancel when the intent receipt was lost', async () => {
+  const initial = queueFixture();
+  initial.queue.add([sizedFile('first')]);
+  initial.fail.reserve = true;
+  await initial.queue.start();
+  const { queue, events, shared } = queueFixture(initial.shared);
+  assert.equal(queue.items[0].reservationId, undefined);
+  assert.equal(queue.files.size, 0);
   await queue.cancel(queue.items[0].key);
   assert.deepEqual(events.map(event => event[0]), ['reserve', 'status', 'cancel']);
+  assert.equal(events[0][1], events[1][1]);
+  assert.equal(events[1][1], events[2][1]);
+  assert.equal(shared.remote.get(events[0][1]).state, 'aborted');
   assert.equal(queue.items[0].phase, 'cancelled');
 });
 

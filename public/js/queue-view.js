@@ -74,7 +74,7 @@ function mountUploadQueue(element) {
     }));
     remove.addEventListener('click', () => attempt(() => queue.remove(item.key)));
     cancel.addEventListener('click', () => attempt(() => {
-      if (window.confirm('Cancel this upload and release its confirmed reservation?')) void queue.cancel(item.key);
+      if (window.confirm('Cancel this queued upload?')) void queue.cancel(item.key);
     }));
     list.append(node);
     return { node, fields, attach, remove, cancel, reselect: get('[data-reselect]'),
@@ -142,7 +142,10 @@ function mountUploadQueue(element) {
           throw error;
         }
       },
-      status: id => request(endpoint(id), 'GET'),
+      status: async (id, { reservationKey } = {}) => uploadResponse(await fetch(endpoint(id), {
+        headers: { 'x-csrf-token': csrf, ...(reservationKey ? { 'x-upload-key': reservationKey } : {}) },
+        cache: 'no-store', redirect: 'error',
+      })),
       async chunk(id, offset, blob) {
         const digest = await digestBytes(await blob.arrayBuffer());
         return request(endpoint(id) + '/chunks/' + offset, 'PUT', blob,

@@ -261,7 +261,18 @@ class UploadQueue {
       this.issues.delete(item.key);
       this.note('Checking the reservation before cancellation.');
       const id = item.reservationId ?? await this.api.reservationId(item.key);
-      const status = await this.api.status(id);
+      let status;
+      try {
+        status = await this.api.status(id, { reservationKey: item.reservationId ? undefined : item.key });
+      } catch (error) {
+        if (item.reservationId || error?.statusCode !== 404 || error.code !== 'UPLOAD_RESERVATION_ABSENT') throw error;
+        item.phase = 'cancelled';
+        this.files.delete(item.key);
+        this.verified.delete(item.key);
+        this.persist();
+        this.note('Upload cancelled locally. No reservation was found.');
+        return;
+      }
       if (status?.id !== id) throw new Error('Could not verify the reservation to cancel.');
       this.record(item, status);
       if (item.phase === 'pending') {

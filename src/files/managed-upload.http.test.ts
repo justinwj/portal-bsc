@@ -98,6 +98,60 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
 
 
 
+  it('7L-R1 only confirms reservation absence for the authenticated queue owner', async () => {
+    const owner = await actor(), other = await actor('member');
+    const key = randomUUID();
+    const id = 'upload-' + createHash('sha256').update('owner\0' + key).digest('hex');
+    const check = (cookie: string, requestKey: string = key) => fetch(url + '/uploads/' + id, {
+      headers: { cookie, 'x-upload-key': requestKey }, redirect: 'manual',
+    });
+    assert.equal((await check('')).status, 401);
+    assert.equal((await check(other.client.cookie)).status, 403);
+    assert.equal((await check(owner.client.cookie, randomUUID())).status, 403);
+    const ordinaryStatus = await owner.client.request('/uploads/' + id);
+    assert.equal(ordinaryStatus.status, 404);
+    assert.equal(JSON.parse(ordinaryStatus.body).code, undefined);
+    const missing = await check(owner.client.cookie);
+    assert.equal(missing.status, 404);
+    assert.deepEqual(await missing.json(), { statusCode: 404, message: 'Upload not found', code: 'UPLOAD_RESERVATION_ABSENT' });
+    store.failRead = true;
+    assert.equal((await check(owner.client.cookie)).status, 503);
+    assert.equal(store.files.size, 0);
+  });
+
+  it('7L-R1 checks for absence after an in-flight reservation has settled', async () => {
+    await confirm();
+    const owner = await actor(), key = randomUUID();
+    const id = 'upload-' + createHash('sha256').update('owner\0' + key).digest('hex');
+    let beginWrite!: () => void, unblock!: () => void;
+    const writing = new Promise<void>(resolve => { beginWrite = resolve; });
+    const unblocked = new Promise<void>(resolve => { unblock = resolve; });
+    const putDocument = store.putDocument.bind(store);
+    mock.method(store, 'putDocument', async (database: string, doc: any) => {
+      if (database === 'portal_files' && doc._id === id) {
+        beginWrite();
+        await unblocked;
+      }
+      return putDocument(database, doc);
+    });
+    const reserving = intent(owner, 3, 'sample.txt', key);
+    let checking: Promise<Response> | undefined;
+    try {
+      await within(writing, 5000, 'Reservation did not reach its write');
+      checking = fetch(url + '/uploads/' + id, { headers: { cookie: owner.client.cookie, 'x-upload-key': key } });
+      const premature = await Promise.race([checking.then(response => response.status),
+        new Promise(resolve => setTimeout(resolve, 150, undefined))]);
+      assert.equal(premature, undefined, 'Status answered before the reservation finished');
+    } finally {
+      unblock();
+      const result = await reserving;
+      assert.equal(result.status, 201, result.body);
+    }
+    const status = await checking;
+    assert.equal(status.status, 200);
+    assert.equal((await status.json() as { id: string }).id, id);
+  });
+
   it('7K shutdown interrupts ZIP inspection and retains the acknowledged resumable reservation', async () => {
     const { writeGeneratedZip } = await import('../../test/fixtures/generated-zip');
     const fixture = join(root, 'shutdown-archive.zip');

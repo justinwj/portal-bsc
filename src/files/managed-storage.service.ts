@@ -24,6 +24,10 @@ const MiB = 1024 * 1024;
 
 type UploadRequest = Request & { session?: any };
 
+function reservationId(ownerId: string, key: string) {
+  return 'upload-' + createHash('sha256').update(ownerId + '\0' + key).digest('hex');
+}
+
 function configuredChunkBytes() {
   const bytes = Number(process.env.PORTAL_UPLOAD_CHUNK_BYTES ?? 32 * MiB);
   if (!Number.isSafeInteger(bytes) || bytes < 16 * MiB || bytes > 64 * MiB) {
@@ -394,7 +398,7 @@ export class ManagedStorage implements OnModuleDestroy {
           throw new BadRequestException('Invalid exact byte size');
         const fields = [dto.originalFilename, dto.title, dto.description, dto.sizeBytes];
         const visibility = dto.visibility ?? 'all-members';
-        const id = 'upload-' + createHash('sha256').update(user._id + '\0' + dto.idempotencyKey).digest('hex');
+        const id = reservationId(user._id, dto.idempotencyKey);
         const fingerprint = createHash('sha256').update(JSON.stringify([...fields, visibility, ...(dto.protocol ? [dto.protocol] : []), ...(dto.projectId ? [dto.projectId] : [])])).digest('hex');
         const existing = await this.document('portal_files', id);
         if (existing) {
@@ -431,9 +435,21 @@ export class ManagedStorage implements OnModuleDestroy {
       }
     });
   }
-  async status(id: string, userId: string) {
-    const doc = await this.document('portal_files', id); if (!doc || doc.uploadedByUserId !== userId)
-      throw new NotFoundException('Upload not found'); this.valid(doc); return this.uploadStatus(doc);
+  async status(id: string, userId: string, key?: string) {
+    if (key !== undefined && (!uuid.test(key) || id !== reservationId(userId, key))) {
+      throw new ForbiddenException('Sign in as the account that owns this upload queue');
+    }
+    const read = async () => {
+      const doc = await this.document('portal_files', id);
+      if (!doc && key !== undefined) {
+        throw new NotFoundException({ statusCode: 404, message: 'Upload not found', code: 'UPLOAD_RESERVATION_ABSENT' });
+      }
+      if (!doc || doc.uploadedByUserId !== userId) throw new NotFoundException('Upload not found');
+      this.valid(doc);
+      return this.uploadStatus(doc);
+    };
+    // An already-started admission must settle before absence can be confirmed.
+    return key === undefined ? read() : this.users.coordinateStorage(read);
   }
   async lookup(id: string) { return this.document('portal_files', id); }
   async canRead(file: any, user: SessionUser) {

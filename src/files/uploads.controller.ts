@@ -59,7 +59,7 @@ export class UploadsController {
     @Req()
     req: Request & {
       session?: any;
-    }) { return this.storage.status(id, req.session.user.id); }
+    }) { return this.storage.status(id, req.session.user.id, req.get('x-upload-key')); }
   @BrowserPage()
   @Get('recycle-bin')
   async recycleBin(@Req() req: Request & { session?: any }, @Res() res: Response) {
