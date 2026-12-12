@@ -194,7 +194,7 @@ describe('persistent managed uploads using real CouchDB and Redis',{concurrency:
     const file=await doc('portal_files',id);assert.equal(file.storedFilename,original.storedFilename);assert.equal(file.sizeBytes,3);assert.equal(file.uploadedByUserId,owner._id);
   });
   it('enforces competing real HTTP reservations at the exact remaining global boundary',async()=>{
-    const docs=(await db.use('portal_files').list({include_docs:true})).rows.map((r:any)=>r.doc).filter((f:any)=>f.schemaVersion===2&&f.storageId===storageId&&f.upload.state!=='aborted');const used=docs.reduce((n:bigint,f:any)=>n+BigInt(f.sizeBytes),0n);
+    const docs=(await db.use('portal_files').list({include_docs:true})).rows.map((r:any)=>r.doc).filter((f:any)=>f.schemaVersion===2&&f.storageId===storageId&&!['aborted','purged'].includes(f.upload.state));const used=docs.reduce((n:bigint,f:any)=>n+BigInt(f.sizeBytes),0n);
     await replacePolicy({...baselinePolicy,globalStorageQuota:{mode:'limited',bytes:(used+3n).toString()}});const a=await actor(),b=await actor(name+'-member'),r=await Promise.all([intent(a,3),intent(b,3)]);assert.deepEqual(r.map(x=>x.status).sort(),[201,409]);
   });
   it('round-trips macro-enabled Office bytes as an opaque attachment with no preview',async()=>{

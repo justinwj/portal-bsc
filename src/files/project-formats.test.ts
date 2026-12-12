@@ -100,3 +100,49 @@ it('validates LAS point bounds and identifiable LASzip metadata without decoding
  await validate('laz',Buffer.concat([laz,vlr,Buffer.alloc(8)]));
  await assert.rejects(validate('laz',Buffer.concat([laz,Buffer.alloc(vlr.length+8)])),/content does not match/);
 });
+
+it('addresses a 200 GB ZIP64 stored member using only bounded metadata reads', async () => {
+ const { inspectArchive } = await import('./archive-validation');
+ const name = Buffer.from('project.tif'), memberSize = 200000000000n;
+ const extended = Buffer.alloc(20);
+ extended.writeUInt16LE(1, 0); extended.writeUInt16LE(16, 2);
+ extended.writeBigUInt64LE(memberSize, 4); extended.writeBigUInt64LE(memberSize, 12);
+ const localHeader = Buffer.alloc(30);
+ localHeader.writeUInt32LE(0x04034b50, 0); localHeader.writeUInt16LE(45, 4);
+ localHeader.writeUInt32LE(0xffffffff, 18); localHeader.writeUInt32LE(0xffffffff, 22);
+ localHeader.writeUInt16LE(name.length, 26); localHeader.writeUInt16LE(extended.length, 28);
+ const local = Buffer.concat([localHeader, name, extended]);
+ const centralHeader = Buffer.alloc(46);
+ centralHeader.writeUInt32LE(0x02014b50, 0); centralHeader.writeUInt16LE(45, 6);
+ centralHeader.writeUInt32LE(0xffffffff, 20); centralHeader.writeUInt32LE(0xffffffff, 24);
+ centralHeader.writeUInt16LE(name.length, 28); centralHeader.writeUInt16LE(extended.length, 30);
+ const central = Buffer.concat([centralHeader, name, extended]);
+ const offset = Number(memberSize) + local.length, endPosition = offset + central.length;
+ const end = Buffer.alloc(56), locator = Buffer.alloc(20), classic = Buffer.alloc(22);
+ end.writeUInt32LE(0x06064b50, 0); end.writeBigUInt64LE(44n, 4); end.writeUInt16LE(45, 12); end.writeUInt16LE(45, 14);
+ end.writeBigUInt64LE(1n, 24); end.writeBigUInt64LE(1n, 32);
+ end.writeBigUInt64LE(BigInt(central.length), 40); end.writeBigUInt64LE(BigInt(offset), 48);
+ locator.writeUInt32LE(0x07064b50, 0); locator.writeBigUInt64LE(BigInt(endPosition), 8); locator.writeUInt32LE(1, 16);
+ classic.writeUInt32LE(0x06054b50, 0); classic.writeUInt16LE(0xffff, 8); classic.writeUInt16LE(0xffff, 10);
+ classic.writeUInt32LE(0xffffffff, 12); classic.writeUInt32LE(0xffffffff, 16);
+ const footer = Buffer.concat([central, end, locator, classic]);
+ const virtualSize = offset + footer.length;
+ let totalRead = 0;
+ const handle = {
+   async read(buffer: Buffer, index: number, length: number, position: number) {
+     assert.ok(position >= 0 && position + length <= virtualSize);
+     totalRead += length;
+     buffer.fill(0, index, index + length);
+     for (const [start, section] of [[0, local], [offset, footer]] as const) {
+       const copyStart = Math.max(start, position), copyEnd = Math.min(start + section.length, position + length);
+       if (copyEnd > copyStart) section.copy(buffer, index + copyStart - position, copyStart - start, copyEnd - start);
+     }
+     return { bytesRead: length, buffer };
+   },
+ } as unknown as Parameters<typeof inspectArchive>[0];
+ const [entry] = await inspectArchive(handle, virtualSize);
+ assert.equal(entry.compressed, Number(memberSize));
+ assert.equal(entry.uncompressed, Number(memberSize));
+ assert.equal(entry.end, offset);
+ assert.ok(totalRead < 70 * 1024);
+});
