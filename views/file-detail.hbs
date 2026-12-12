@@ -22,6 +22,11 @@
         </select></label>
         <button type="submit">Save project association</button>
       </form>
+      <form method="POST" action="/files/{{file._id}}/recycle">
+        <input type="hidden" name="_csrf" value="{{csrfToken}}" />
+        <label><input type="checkbox" name="confirm" value="yes" required /> Confirm move to Recycle Bin</label>
+        <button type="submit">Move to Recycle Bin</button>
+      </form>
     {{/if}}
   {{/if}}
 </section>

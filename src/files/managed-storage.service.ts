@@ -14,7 +14,9 @@ import { UploadIntentDto, UploadPolicyDto } from './upload.dto';
 import { uploadExtension, uploadExtensions, validateUploadContent } from './upload-types';
 import { FileProject, isProjectId, ProjectId } from '../common/projects';
 import { managedVisibility, ManagedVisibility } from '../common/file-visibility';
-const POLICY = 'managed-upload-policy', STORAGE = 'managed-storage-registration';
+const POLICY = 'managed-upload-policy', STORAGE = 'managed-storage-registration', RECYCLE_POLICY = 'managed-recycle-policy';
+const lifecycleStates = ['recycled', 'purging', 'purged'];
+const completeStates = ['committed', ...lifecycleStates];
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const idPattern = /^upload-[a-f0-9]{64}$/;
 const sha256Pattern = /^[a-f0-9]{64}$/;
@@ -54,6 +56,11 @@ export interface ManagedFile {
   sizeBytes: number;
   sha256: string;
   scanResult: 'not-scanned';
+  recycle?: {
+    version: 1;
+    recycledAt: string;
+    purge?: { requestedAt: string; username: string; ip?: string };
+  };
   createdAt: string;
   updatedAt: string;
   upload: {
@@ -136,10 +143,16 @@ export class ManagedStorage implements OnModuleDestroy {
       || chunks.offset < 0 || chunks.offset > doc.sizeBytes
       || (chunks.offset !== doc.sizeBytes && chunks.offset % chunks.chunkBytes !== 0)
       || (chunks.offset > 0 && !doc.upload.identity)
-      || (['prepared', 'committed'].includes(doc.upload.state) && chunks.offset !== doc.sizeBytes))) {
+      || (['prepared', ...completeStates].includes(doc.upload.state) && chunks.offset !== doc.sizeBytes))) {
       throw this.unavailable();
     }
-    if (doc.upload.state === 'committed' && !/^[a-f0-9]{64}$/.test(doc.sha256))
+    const isLifecycle = lifecycleStates.includes(doc.upload.state), recycle = doc.recycle;
+    if (isLifecycle !== (recycle !== undefined) || (isLifecycle && (!recycle || recycle.version !== 1
+      || typeof recycle.recycledAt !== 'string' || !Number.isFinite(Date.parse(recycle.recycledAt))
+      || !doc.upload.identity || (doc.upload.state !== 'recycled') !== (recycle.purge !== undefined)
+      || (recycle.purge && (typeof recycle.purge.username !== 'string' || !Number.isFinite(Date.parse(recycle.purge.requestedAt))
+        || (recycle.purge.ip !== undefined && typeof recycle.purge.ip !== 'string')))))) throw this.unavailable();
+    if (completeStates.includes(doc.upload.state) && !sha256Pattern.test(doc.sha256))
       throw this.unavailable();
   }
   private async syncDirectory(path: string) {
@@ -300,17 +313,17 @@ export class ManagedStorage implements OnModuleDestroy {
       const entries = await fs.opendir(join(this.root!, directory));
       for await (const entry of entries) {
         const file = known.get(entry.name);
-        if (!file || !entry.isFile() || directory === 'quarantine' || ['aborted', 'reserved'].includes(file.upload.state) || (file.upload.state === 'committed' && directory !== 'objects'))
+        if (!file || !entry.isFile() || directory === 'quarantine' || ['aborted', 'reserved', 'purged'].includes(file.upload.state) || (completeStates.includes(file.upload.state) && directory !== 'objects'))
           throw this.unavailable();
         const physical = await fs.lstat(join(this.root!, directory, entry.name), { bigint: true });
-        if (!physical.isFile() || physical.isSymbolicLink() || physical.nlink !== 1n || physical.size > BigInt(file.sizeBytes) || (['committed', 'prepared'].includes(file.upload.state) && physical.size !== BigInt(file.sizeBytes)))
+        if (!physical.isFile() || physical.isSymbolicLink() || physical.nlink !== 1n || physical.size > BigInt(file.sizeBytes) || (['prepared', ...completeStates].includes(file.upload.state) && physical.size !== BigInt(file.sizeBytes)))
           throw this.unavailable();
         if (directory === 'objects')
           objects.add(entry.name);
       }
     }
     for (const file of known.values())
-      if (file.upload.state === 'committed' && !objects.has(file.storedFilename))
+      if (['committed', 'recycled'].includes(file.upload.state) && !objects.has(file.storedFilename))
         throw this.unavailable();
     // A legacy managed marker without storage provenance cannot authorize writes.
     if (files.some(f => f.storageScope === 'portal-managed' && (f as any).schemaVersion !== 2))
@@ -341,7 +354,7 @@ export class ManagedStorage implements OnModuleDestroy {
   }
   private async disk(files: ManagedFile[], extra: bigint) {
     let remaining = extra;
-    for (const f of files.filter(f => f.schemaVersion === 2 && !['committed', 'aborted'].includes(f.upload.state))) {
+    for (const f of files.filter(f => f.schemaVersion === 2 && !['aborted', ...completeStates].includes(f.upload.state))) {
       let written = 0n;
       for (const directory of ['staging', 'objects']) {
         try {
@@ -394,8 +407,8 @@ export class ManagedStorage implements OnModuleDestroy {
         }
         if (!this.fileSizeAllowed(BigInt(dto.sizeBytes), policy.maxFileBytes, user))
           throw new PayloadTooLargeException('File exceeds the configured maximum upload size');
-        const files = await this.capacity(user, BigInt(dto.sizeBytes)), pending = files.filter(f => f.schemaVersion === 2 && !['aborted', 'committed'].includes(f.upload.state));
-        if (files.filter(f => f.schemaVersion === 2 && f.uploadedByUserId === user._id && f.upload.state !== 'aborted').length >= this.objectBudget() || files.length >= 50000 || files.filter(f => f.uploadedByUserId === user._id).length >= 10000)
+        const files = await this.capacity(user, BigInt(dto.sizeBytes)), pending = files.filter(f => f.schemaVersion === 2 && !['aborted', ...completeStates].includes(f.upload.state));
+        if (files.filter(f => f.schemaVersion === 2 && f.uploadedByUserId === user._id && !['aborted', 'purged'].includes(f.upload.state)).length >= this.objectBudget() || files.length >= 50000 || files.filter(f => f.uploadedByUserId === user._id).length >= 10000)
           throw new ConflictException('Managed object or retained journal capacity has been reached');
         if (pending.length >= 16 || pending.filter(f => f.uploadedByUserId === user._id).length >= 2)
           throw new ConflictException('Too many outstanding upload reservations');
@@ -514,10 +527,16 @@ export class ManagedStorage implements OnModuleDestroy {
   }, file: ManagedFile) {
     if (!file.upload.chunks && createHash('sha256').update(req.sessionID).digest('hex') !== file.upload.sessionDigest)
       throw new ForbiddenException('Use the original current login for this upload');
+    return this.currentSession(req, file.uploadedByUserId, file.upload.sessionVersion);
+  }
+
+  private async currentSession(req: UploadRequest, ownerId: string, version: number) {
     const current: any = await new Promise((resolve, reject) => req.sessionStore.get(req.sessionID, (error, session) => error ? reject(error) : resolve(session)));
-    if (!current?.user || current.user.id !== file.uploadedByUserId || new Date(current.cookie?.expires ?? 0).getTime() <= Date.now())
-      throw new ForbiddenException('The upload login expired or was revoked');
-    return this.account(file.uploadedByUserId, file.upload.sessionVersion);
+    if (!current?.user || current.user.id !== ownerId || (current.user.sessionVersion ?? 0) !== version
+      || new Date(current.cookie?.expires ?? 0).getTime() <= Date.now()) {
+      throw new ForbiddenException('The login expired or was revoked');
+    }
+    return this.account(ownerId, version);
   }
   async receive(id: string, req: Request & {
     session?: any;
@@ -618,7 +637,7 @@ export class ManagedStorage implements OnModuleDestroy {
         const current = await this.document('portal_files', id);
         if (current) {
           this.valid(current);
-          if (current.upload.state !== 'committed' && closed) {
+          if (!completeStates.includes(current.upload.state) && closed) {
             await this.users.coordinateStorage(() => this.cleanup(current));
             cleaned = true;
           }
@@ -661,6 +680,141 @@ export class ManagedStorage implements OnModuleDestroy {
       this.event(file, 'file.project_changed', actor, req, { previous, projectId });
       await this.deliver(await this.save('portal_files', file));
     });
+  }
+
+
+  async recycleRetentionDays() {
+    const stored = await this.document('portal_users', RECYCLE_POLICY);
+    if (!stored) return 30;
+    if (stored.type !== 'recycle-policy' || stored.version !== 1 || !Number.isSafeInteger(stored.days)
+      || stored.days < 1 || stored.days > 3650) throw this.unavailable();
+    return stored.days as number;
+  }
+
+  async configureRecycle(days: number, req: UploadRequest) {
+    return this.users.coordinateStorage(async () => {
+      const actor = await this.administrator(req.session.user.id);
+      const previous = await this.recycleRetentionDays();
+      if (days === previous) return;
+      const old = await this.document('portal_users', RECYCLE_POLICY);
+      await this.save('portal_users', { ...old, _id: RECYCLE_POLICY, type: 'recycle-policy', version: 1, days });
+      try {
+        await this.database.logAudit('recycle.policy_changed', { previous, days }, actor._id, actor.username, req.ip);
+      } catch {
+        throw new ServiceUnavailableException('Retention was saved but audit completion could not be verified');
+      }
+    });
+  }
+
+  async recycledFiles(req: UploadRequest) {
+    const owner = await this.account(req.session.user.id, req.session.user.sessionVersion ?? 0);
+    const files: Array<{ id: string; title: string; size: number; recycledAt: string; pendingPurge: boolean }> = [];
+    for (const record of await this.database.listFiles()) {
+      if (record.schemaVersion !== 2 || record.uploadedByUserId !== owner._id) continue;
+      const file = record as unknown as ManagedFile;
+      if (!['recycled', 'purging'].includes(file.upload?.state)) continue;
+      this.valid(file);
+      files.push({ id: file._id, title: file.title, size: file.sizeBytes, recycledAt: file.recycle!.recycledAt,
+        pendingPurge: file.upload.state === 'purging' });
+    }
+    return files;
+  }
+
+  async changeLifecycle(id: string, action: 'recycle' | 'restore' | 'purge', req: UploadRequest) {
+    return this.users.coordinateStorage(async () => {
+      if (!this.root || this.blocked || this.stopping) throw this.unavailable();
+      await this.roots();
+      const owner = req.session.user;
+      const actor = await this.currentSession(req, owner.id, owner.sessionVersion ?? 0);
+      let file = await this.document('portal_files', id);
+      if (!file || file.schemaVersion !== 2 || file.uploadedByUserId !== actor._id) throw new NotFoundException('File not found');
+      this.valid(file);
+      if (this.workers.has(actor._id + '\0' + id)) throw new ConflictException('Wait for the upload to finish before changing its lifecycle');
+      const expected = action === 'recycle' ? 'committed' : 'recycled';
+      const next = action === 'recycle' ? 'recycled' : action === 'restore' ? 'committed' : 'purging';
+      if (file.upload.state === 'purged' && action === 'purge') {
+        await this.deliver(file);
+        return;
+      }
+      if (file.upload.state !== expected) throw new NotFoundException('File not found');
+      file = await this.deliver(file);
+      try {
+        await this.verifyLifecycleObject(file, action === 'restore');
+      } catch {
+        this.blocked = true;
+        throw this.unavailable();
+      }
+      await this.currentSession(req, owner.id, owner.sessionVersion ?? 0);
+      const now = new Date().toISOString();
+      if (action === 'recycle') file.recycle = { version: 1, recycledAt: now };
+      if (action === 'restore') delete file.recycle;
+      if (action === 'purge') file.recycle!.purge = { requestedAt: now, username: actor.username, ...(req.ip ? { ip: req.ip } : {}) };
+      file.upload.state = next;
+      file.updatedAt = now;
+      this.event(file, action === 'purge' ? 'file.purge_requested' : action === 'restore' ? 'file.restored' : 'file.recycled',
+        actor, req, { sizeBytes: file.sizeBytes, sha256: file.sha256 });
+      file = await this.save('portal_files', file);
+      if (action !== 'purge') {
+        await this.deliver(file);
+        return;
+      }
+      try {
+        await this.checkpoint('purge-recorded', file);
+        await this.finishPurge(file);
+      } catch {
+        this.blocked = true;
+        throw this.unavailable();
+      }
+    });
+  }
+
+  private async verifyLifecycleObject(file: ManagedFile, verifyHash: boolean) {
+    const target = join(this.root!, 'objects', file.storedFilename);
+    const before = await fs.lstat(target, { bigint: true });
+    if (before.isSymbolicLink() || !this.matchesIdentity(file, before) || before.nlink !== 1n
+      || before.size !== BigInt(file.sizeBytes)) throw this.unavailable();
+    if (!verifyHash) return;
+    const handle = await fs.open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (!this.matchesIdentity(file, opened) || opened.nlink !== 1n || opened.size !== before.size) throw this.unavailable();
+      const hash = createHash('sha256');
+      for await (const data of handle.createReadStream({ autoClose: false, start: 0 })) hash.update(data);
+      const after = await handle.stat({ bigint: true });
+      if (hash.digest('hex') !== file.sha256 || after.size !== opened.size
+        || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) throw this.unavailable();
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async finishPurge(file: ManagedFile) {
+    this.valid(file);
+    if (file.upload.state !== 'purging') throw this.unavailable();
+    await this.roots();
+    const directory = join(this.root!, 'objects');
+    for (const alias of ['staging', 'quarantine']) {
+      try {
+        await fs.lstat(join(this.root!, alias, file.storedFilename));
+        throw this.unavailable();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    try {
+      await this.verifyLifecycleObject(file, false);
+      await fs.unlink(join(directory, file.storedFilename));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    await this.checkpoint('purge-unlinked', file);
+    await this.syncDirectory(directory);
+    file.upload.state = 'purged';
+    file.updatedAt = new Date().toISOString();
+    const purge = file.recycle!.purge!;
+    this.event(file, 'file.purged', { _id: file.uploadedByUserId, username: purge.username },
+      { ip: purge.ip }, { sizeBytes: file.sizeBytes, sha256: file.sha256 });
+    await this.deliver(await this.save('portal_files', file));
   }
 
   private uploadStatus(file: ManagedFile) {
@@ -864,7 +1018,7 @@ export class ManagedStorage implements OnModuleDestroy {
     return this.users.coordinateStorage(async () => {
       const file = await this.ownedChunkUpload(id, req);
       await this.account(req.session.user.id, req.session.user.sessionVersion ?? 0);
-      if (this.workers.has(file.uploadedByUserId + '\0' + id) || file.upload.state === 'committed') {
+      if (this.workers.has(file.uploadedByUserId + '\0' + id) || completeStates.includes(file.upload.state)) {
         throw new ConflictException('Pause the transfer before cancelling; completed files cannot be cancelled');
       }
       if (file.upload.state !== 'aborted') await this.cleanup(file);
@@ -953,7 +1107,7 @@ export class ManagedStorage implements OnModuleDestroy {
   private async cleanup(file: ManagedFile) {
     await this.roots();
     this.valid(file);
-    if (file.upload.state === 'committed')
+    if (completeStates.includes(file.upload.state))
       throw this.unavailable();
     // Validate every candidate before removing either alias. A collision is not
     // evidence that the existing destination belongs to this upload.
@@ -991,12 +1145,12 @@ export class ManagedStorage implements OnModuleDestroy {
         if (!info.isFile() || info.isSymbolicLink() || info.nlink > 2)
           throw this.unavailable();
         await fs.unlink(path);
-        await this.syncDirectory(join(this.root!, directory));
       }
       catch (error: any) {
         if (error.code !== 'ENOENT')
           throw error;
       }
+      await this.syncDirectory(join(this.root!, directory));
     }
     file.upload.state = 'aborted';
     await this.save('portal_files', file);
@@ -1033,7 +1187,7 @@ export class ManagedStorage implements OnModuleDestroy {
       for (const file of known.values()) {
         if (!registration)
           throw this.unavailable();
-        if (file.upload.state === 'aborted') {
+        if (['aborted', 'purged'].includes(file.upload.state)) {
           for (const directory of ['staging', 'objects']) {
             try {
               await fs.lstat(join(this.root, directory, file.storedFilename));
@@ -1044,12 +1198,17 @@ export class ManagedStorage implements OnModuleDestroy {
                 throw error;
             }
           }
+          if (file.upload.state === 'purged') await this.deliver(file);
         }
-        else if (file.upload.state === 'committed') {
+        else if (file.upload.state === 'purging') {
+          await this.finishPurge(file);
+        }
+        else if (['committed', 'recycled'].includes(file.upload.state)) {
           const handle = await fs.open(join(this.root, 'objects', file.storedFilename), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
           try {
             const s = await handle.stat({ bigint: true });
-            if (!s.isFile() || s.nlink !== 1n || s.size !== BigInt(file.sizeBytes))
+            if (!s.isFile() || s.nlink !== 1n || s.size !== BigInt(file.sizeBytes)
+                || (file.upload.state === 'recycled' && !this.matchesIdentity(file, s)))
               throw this.unavailable();
             const hash = createHash('sha256');
             for await (const chunk of handle.createReadStream({ autoClose: false }))

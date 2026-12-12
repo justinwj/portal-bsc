@@ -51,6 +51,36 @@ describe('persistent managed uploads using real CouchDB and Redis',{concurrency:
   });
 
 
+
+  it('7J restores a recycled object after restart and finishes a durable purge intent', async () => {
+    const a = await actor();
+    const id = await upload(a);
+    const original = await doc('portal_files', id);
+    assert.equal((await a.client.request('/files/' + id + '/recycle', { confirm:'yes', _csrf:a.csrf })).status, 303);
+    await app.close(); await start();
+    const fresh = await actor(), reader = await actor(name + '-member');
+    assert.equal((await fresh.client.request('/download/' + id)).status, 404);
+    assert.equal((await fresh.client.request('/recycle-bin/' + id + '/restore', { confirm:'yes', _csrf:fresh.csrf })).status, 303);
+    assert.equal((await fresh.client.request('/download/' + id)).body, 'abc');
+    assert.equal((await reader.client.request('/download/' + id)).status, 404);
+    assert.equal((await fresh.client.request('/files/' + id + '/recycle', { confirm:'yes', _csrf:fresh.csrf })).status, 303);
+    const recorded = await doc('portal_files', id);
+    await app.close();
+    // Model death after a durable, authorized purge intent, before unlink.
+    recorded.upload.state = 'purging';
+    recorded.recycle.purge = { requestedAt: new Date().toISOString(), username: name, ip: '127.0.0.1' };
+    await db.use('portal_files').insert(recorded);
+    await start();
+    const result = await doc('portal_files', id);
+    assert.equal(result.upload.state, 'purged');
+    assert.equal(result.sha256, original.sha256);
+    assert.equal(result.storedFilename, original.storedFilename);
+    assert.deepEqual(result.upload.auditOutbox, []);
+    await assert.rejects(stat(join(root, 'objects', original.storedFilename)), { code: 'ENOENT' });
+    const events = (await db.use('portal_audit').list({ include_docs: true })).rows
+      .map((row: any) => row.doc).filter((audit: any) => audit.details?.fileId === id);
+    assert.equal(events.filter((audit: any) => audit.event === 'file.purged').length, 1);
+  });
   it('7J keeps an invSys project association after restart without widening legacy recipient access', async () => {
     const a = await actor();
     const id = await upload(a);

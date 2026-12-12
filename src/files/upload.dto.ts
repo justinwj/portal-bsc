@@ -29,6 +29,16 @@ export class UploadIntentDto {
   @IsIn(Object.keys(projectLabels))
   projectId?: ProjectId;
 }
+export class FileLifecycleDto {
+  @IsIn(['yes'])
+  confirm: string;
+}
+export class RecyclePolicyDto {
+  @IsString()
+  @Matches(/^(?:[1-9]\d{0,2}|[12]\d{3}|3[0-5]\d{2}|36[0-4]\d|3650)$/)
+  days: string;
+}
+
 export class FileProjectDto {
   @IsIn(['none', ...Object.keys(projectLabels)])
   projectId: ProjectId | 'none';

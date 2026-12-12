@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { AuthGuard, BrowserPage } from '../common/guards/auth.guard';
 import { AdminGuard } from '../common/guards/admin.guard';
 import { ManagedStorage } from './managed-storage.service';
-import { CompleteUploadDto, FileProjectDto, SharingDto, UploadIntentDto, UploadPolicyDto } from './upload.dto';
+import { CompleteUploadDto, FileLifecycleDto, FileProjectDto, RecyclePolicyDto, SharingDto, UploadIntentDto, UploadPolicyDto } from './upload.dto';
 @Controller()
 @UseGuards(AuthGuard)
 export class UploadsController {
@@ -60,6 +60,33 @@ export class UploadsController {
     req: Request & {
       session?: any;
     }) { return this.storage.status(id, req.session.user.id); }
+  @BrowserPage()
+  @Get('recycle-bin')
+  async recycleBin(@Req() req: Request & { session?: any }, @Res() res: Response) {
+    return res.render('recycle-bin', { title: 'Recycle Bin', user: req.session.user,
+      files: await this.storage.recycledFiles(req), days: await this.storage.recycleRetentionDays() });
+  }
+  @Post('files/:id/recycle')
+  async recycle(@Param('id') id: string, @Body() _dto: FileLifecycleDto, @Req() req: Request & { session?: any }, @Res() res: Response) {
+    await this.storage.changeLifecycle(id, 'recycle', req);
+    return res.redirect(303, '/recycle-bin');
+  }
+  @Post('recycle-bin/:id/restore')
+  async restore(@Param('id') id: string, @Body() _dto: FileLifecycleDto, @Req() req: Request & { session?: any }, @Res() res: Response) {
+    await this.storage.changeLifecycle(id, 'restore', req);
+    return res.redirect(303, '/files/' + encodeURIComponent(id));
+  }
+  @Post('recycle-bin/:id/purge')
+  async purge(@Param('id') id: string, @Body() _dto: FileLifecycleDto, @Req() req: Request & { session?: any }, @Res() res: Response) {
+    await this.storage.changeLifecycle(id, 'purge', req);
+    return res.redirect(303, '/recycle-bin');
+  }
+  @Post('admin/settings/recycle')
+  @UseGuards(AdminGuard)
+  async configureRecycle(@Body() dto: RecyclePolicyDto, @Req() req: Request & { session?: any }, @Res() res: Response) {
+    await this.storage.configureRecycle(Number(dto.days), req);
+    return res.redirect(303, '/recycle-bin');
+  }
   @Post('files/:id/project')
   async assignProject(@Param('id') id: string, @Body() dto: FileProjectDto, @Req() req: Request & { session?: any }, @Res() res: Response) {
     await this.storage.assignProject(id, dto.projectId, req);

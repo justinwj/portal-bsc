@@ -94,6 +94,104 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
 
 
 
+
+
+
+  it('7J keeps resumable reservations charged when disk headroom, quota or owner access changes', async () => {
+    await confirm();
+    const owner = await actor();
+    const reservation = await owner.client.request('/uploads/intents', {
+      originalFilename: 'limits.txt', title: 'Pending', description: '', sizeBytes: '3',
+      idempotencyKey: randomUUID(), protocol: 'chunks-v1',
+    }, 'POST', owner.csrf);
+    const id = JSON.parse(reservation.body).id;
+    const chunk = async (a: typeof owner) => fetch(url + '/uploads/' + id + '/chunks/0', {
+      method: 'PUT', headers: { cookie: a.client.cookie, 'x-csrf-token': a.csrf, 'content-type': 'application/octet-stream',
+        'x-chunk-sha256': createHash('sha256').update('abc').digest('hex') }, body: new Uint8Array(Buffer.from('abc')),
+    });
+    const disk = mock.method(filesystem, 'statfs', async () => ({ bavail: 0n, bsize: 1n }));
+    assert.equal((await chunk(owner)).status, 503);
+    disk.mock.restore();
+    const original = store.settings.globalStorageQuota;
+    store.settings.globalStorageQuota = { mode: 'limited', bytes: '2' };
+    assert.equal((await chunk(owner)).status, 409);
+    assert.equal(store.files.get(id).upload.reservedBytes, '3');
+    store.settings.globalStorageQuota = original;
+    store.users.get('owner').isActive = false;
+    assert.equal((await chunk(owner)).status, 401);
+    store.users.get('owner').isActive = true;
+    const fresh = await actor();
+    assert.equal((await chunk(fresh)).status, 200);
+    assert.equal((await fresh.client.request('/uploads/' + id, undefined, 'DELETE', fresh.csrf)).status, 200);
+    assert.equal(store.files.get(id).upload.state, 'aborted');
+    assert.deepEqual(await readdir(join(root, 'managed', 'staging')), []);
+  });
+  it('7J applies administrator-only retention, and refuses to purge a replaced object', async () => {
+    await confirm();
+    const owner = await actor(), admin = await actor('admin');
+    const setDays = (a: typeof owner) => a.client.request('/admin/settings/recycle', { days: '45' }, 'POST', a.csrf);
+    assert.equal((await setDays(owner)).status, 403);
+    assert.equal((await setDays(admin)).status, 303);
+    assert.match((await owner.client.request('/recycle-bin')).body, /45 days/);
+    const id = await upload(owner);
+    await owner.client.request('/files/' + id + '/recycle', { confirm: 'yes' }, 'POST', owner.csrf);
+    const object = join(root, 'managed', 'objects', store.files.get(id).storedFilename);
+    await filesystem.rename(object, join(root, 'original-fixture'));
+    await writeFile(object, 'xyz');
+    const response = await owner.client.request('/recycle-bin/' + id + '/purge', { confirm: 'yes' }, 'POST', owner.csrf);
+    assert.equal(response.status, 503, response.body);
+    assert.equal(store.files.get(id).upload.state, 'recycled');
+    assert.equal(await readFile(object, 'utf8'), 'xyz');
+  });
+  it('7J hides recycled files, retains their charge, and restores current ACLs without rewriting grants', async () => {
+    await confirm();
+    const owner = await actor(), member = await actor('member'), admin = await actor('admin');
+    const id = await upload(owner);
+    await owner.client.request('/files/' + id + '/sharing', {
+      visibility: 'selected-members', recipientIds: ['member'],
+    }, 'POST', owner.csrf);
+    const file = structuredClone(store.files.get(id));
+    const recycle = (a: typeof owner, confirm: string) =>
+      a.client.request('/files/' + id + '/recycle', { confirm }, 'POST', a.csrf);
+    assert.equal((await recycle(admin, 'yes')).status, 404);
+    assert.equal((await recycle(owner, 'no')).status, 400);
+    assert.equal((await recycle(owner, 'yes')).status, 303);
+    assert.equal((await owner.client.request('/files/' + id)).status, 404);
+    assert.equal((await member.client.request('/download/' + id)).status, 404);
+    assert.match((await owner.client.request('/recycle-bin')).body, /Private title/);
+    assert.doesNotMatch((await admin.client.request('/recycle-bin')).body, /Private title/);
+    assert.equal(await readFile(join(root, 'managed', 'objects', file.storedFilename), 'utf8'), 'abc');
+    store.users.get('member').sessionVersion++;
+    const fresh = await actor('member');
+    assert.equal((await owner.client.request('/recycle-bin/' + id + '/restore', { confirm: 'yes' }, 'POST', owner.csrf)).status, 303);
+    assert.equal((await fresh.client.request('/download/' + id)).status, 404);
+    assert.deepEqual(store.files.get(id).shareVersions, file.shareVersions);
+    assert.equal(store.files.get(id).sha256, file.sha256);
+    assert.equal((await owner.client.request('/download/' + id)).body, 'abc');
+  });
+  it('7J retains quota after an interrupted purge and recovers its verified disposition and audit', async () => {
+    await confirm();
+    const owner = await actor(), admin = await actor('admin');
+    const id = await upload(owner);
+    assert.equal((await owner.client.request('/files/' + id + '/recycle', { confirm: 'yes' }, 'POST', owner.csrf)).status, 303);
+    const ownerQuota = () => admin.client.request('/admin/settings');
+    assert.match((await ownerQuota()).body, /Recycled bytes: 3/);
+    assert.equal((await admin.client.request('/recycle-bin/' + id + '/purge', { confirm: 'yes' }, 'POST', admin.csrf)).status, 404);
+    const storage = app.get(ManagedStorage);
+    const failure = mock.method(storage as any, 'checkpoint', async (name: string) => {
+      if (name === 'purge-unlinked') throw new Error('simulated process interruption');
+    });
+    const interrupted = await owner.client.request('/recycle-bin/' + id + '/purge', { confirm: 'yes' }, 'POST', owner.csrf);
+    assert.equal(interrupted.status, 503, interrupted.body);
+    assert.equal(store.files.get(id).upload.state, 'purging');
+    assert.match((await ownerQuota()).body, /Recycled bytes: 3/);
+    failure.mock.restore();
+    await storage.recover();
+    assert.equal(store.files.get(id).upload.state, 'purged');
+    assert.match((await ownerQuota()).body, /Recycled bytes: 0/);
+    assert.equal((await owner.client.request('/download/' + id)).status, 404);
+    assert.equal([...store.docs.values()].filter(event => event.event === 'file.purged' && event.details.fileId === id).length, 1);
+  });
   it('7J invSys filters projects by visibility and permits only owner association', async () => {
     await confirm();
     const owner = await actor(), member = await actor('member');

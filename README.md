@@ -92,3 +92,5 @@ The [restricted Unix-socket preparation guide](docs/unix-socket-deployment.md) r
 - One application writer is supported. Actual DSM ACLs, antivirus scheduling, backup restore and interactive Rider/Office acceptance still require operator verification.
 
 For Session 7I browser authentication, persisted upload-policy confirmation, visibility compatibility and the application-only upgrade/rollback boundary, see [the release candidate guide](docs/session-7i-application-upgrade.md). No automatic NAS deployment is authorized.
+
+Session 7J adds [resumable uploads and individual file limits](docs/development-session-7j-a.md), [the invSys project area](docs/development-session-7j-b.md), and [the Recycle Bin](docs/development-session-7j-c.md). See the [Session 7J upgrade proposal](docs/session-7j-application-upgrade.md) for the coherent recovery checkpoint, acceptance checks, and downgrade boundary.

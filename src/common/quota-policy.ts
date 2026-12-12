@@ -10,7 +10,7 @@ export interface PortalSettings {
 }
 const GB = 1000000000n, MAX = 9007199254740991n;
 const modes = ['not-configured', 'unlimited'];
-export const managedUploadStates = ['reserved','receiving','prepared','committed','cleanup-pending','aborted','quarantined'];
+export const managedUploadStates = ['reserved','receiving','prepared','committed','cleanup-pending','aborted','quarantined','recycled','purging','purged'];
 export function validateManagedCharge(file:FileRecord):string {
   const upload=(file as any).upload;
   if(file.schemaVersion!==2||!Number.isSafeInteger(file.sizeBytes)||file.sizeBytes<0||!managedUploadStates.includes(upload?.state)
@@ -76,7 +76,7 @@ export function collectUsage(files: FileRecord[], users: UserRecord[]) {
   const owners = new Set(users.filter(u => u.type === 'user').map(u => u._id));
   const perUser = new Map<string, bigint>(), groups = new Map<string, FileRecord[]>(), warnings: string[] = [];
   let knownBytes = 0n, unattributedBytes = 0n, complete = true, attributionComplete = true, excluded = 0, managedFiles = 0;
-  let committedBytes=0n,reservedBytes=0n;
+  let committedBytes=0n,reservedBytes=0n,recycledBytes=0n;
   for (const file of files) {
     if (!file || file.type !== 'file') continue;
     if (typeof file._id !== 'string' || !file._id.trim()) {
@@ -103,15 +103,17 @@ export function collectUsage(files: FileRecord[], users: UserRecord[]) {
       catch{complete=false;warnings.push(`Unknown or conflicting upload accounting for ${id}`);continue;}
       // Abort is written only after confirmed physical cleanup. Conflicting
       // duplicate states must be detected before excluding this journal.
-      if(state==='aborted'){managedFiles--;continue;}
+      if(state==='aborted'||state==='purged'){managedFiles--;continue;}
     }
     const bytes = BigInt(first.sizeBytes); knownBytes += bytes;
-    if(state&&state!=='committed')reservedBytes+=bytes;else committedBytes+=bytes;
+    if (state === 'recycled' || state === 'purging') recycledBytes += bytes;
+    else if (state && state !== 'committed') reservedBytes += bytes;
+    else committedBytes += bytes;
     if (typeof first.uploadedByUserId === 'string' && owners.has(first.uploadedByUserId)) {
       perUser.set(first.uploadedByUserId, (perUser.get(first.uploadedByUserId) ?? 0n) + bytes);
     } else { unattributedBytes += bytes; attributionComplete = false; warnings.push(`Missing or unknown ownership for ${id}`); }
   }
-  return { knownBytes, committedBytes, reservedBytes, perUser, unattributedBytes, complete, attributionComplete, excluded, managedFiles, warnings };
+  return { knownBytes, committedBytes, reservedBytes, recycledBytes, perUser, unattributedBytes, complete, attributionComplete, excluded, managedFiles, warnings };
 }
 
 export function limitStatus(limit: StorageLimit, bytes: bigint, complete: boolean): string {

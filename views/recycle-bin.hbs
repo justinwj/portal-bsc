@@ -1,0 +1,33 @@
+<h1>Recycle Bin</h1>
+<p>Recycled files count against storage limits until permanently deleted.</p>
+<p>Review files after {{days}} days. Permanent deletion is manual.</p>
+{{#if (eq user.role 'admin')}}
+<form method="POST" action="/admin/settings/recycle">
+  <input type="hidden" name="_csrf" value="{{csrfToken}}" />
+  <label>Retention in days<input type="number" name="days" value="{{days}}" min="1" max="3650" required /></label>
+  <button type="submit">Save retention</button>
+</form>
+{{/if}}
+{{#each files}}
+<article class="card">
+  <h2>{{title}}</h2>
+  <p>{{size}} bytes ? Recycled <time>{{recycledAt}}</time></p>
+  {{#if pendingPurge}}
+    <p role="status">Permanent deletion is pending recovery.</p>
+  {{else}}
+    <form method="POST" action="/recycle-bin/{{id}}/restore">
+      <input type="hidden" name="_csrf" value="{{../csrfToken}}" />
+      <label><input type="checkbox" name="confirm" value="yes" required /> Confirm restore</label>
+      <button type="submit">Restore file</button>
+    </form>
+    <form method="POST" action="/recycle-bin/{{id}}/purge">
+      <input type="hidden" name="_csrf" value="{{../csrfToken}}" />
+      <label><input type="checkbox" name="confirm" value="yes" required /> Confirm permanent deletion</label>
+      <button type="submit">Permanently delete file</button>
+    </form>
+  {{/if}}
+</article>
+{{else}}
+<p>Your Recycle Bin is empty.</p>
+{{/each}}
+<p><a href="/files">All files</a></p>
