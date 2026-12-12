@@ -2,6 +2,28 @@
 const form = document.getElementById('upload-form');
 let running = false;
 let attempt;
+let refreshSingleLogin = false;
+
+function needsUploadSignIn(error) {
+  return error?.statusCode === 401 || ['INVALID_CSRF', 'TRANSFER_AUTH_REQUIRED'].includes(error?.code);
+}
+
+async function refreshSingleUploadHeaders(headers) {
+  if (!refreshSingleLogin) return;
+  const context = await uploadResponse(await fetch('/uploads/session', { cache: 'no-store', redirect: 'error' }));
+  if (context.ownerId !== form.dataset.owner) throw new Error('Sign in as the original account before continuing this upload.');
+  headers['x-csrf-token'] = context.csrfToken;
+  form.elements._csrf.value = context.csrfToken;
+  refreshSingleLogin = false;
+}
+
+function singleUploadError(error) {
+  if (!needsUploadSignIn(error)) return error?.message || 'Upload did not complete.';
+  refreshSingleLogin = true;
+  const link = document.getElementById('queue-sign-in');
+  if (link) link.hidden = false;
+  return 'Sign in again as the original account in a new tab, then return here to continue the upload.';
+}
 
 let paused = false;
 const pause = document.getElementById('upload-pause');
@@ -101,9 +123,10 @@ cancel?.addEventListener('click', async () => {
   running = true;
   try {
     const { file, metadata, headers } = selectedUpload();
+    await refreshSingleUploadHeaders(headers);
     await resumableTransfer(file, metadata, headers, status, true);
   } catch (error) {
-    status.textContent = error.message;
+    status.textContent = singleUploadError(error);
   } finally {
     running = false;
   }
@@ -132,6 +155,7 @@ form?.addEventListener('submit', async (event) => {
   button.disabled = true;
   try {
     const { file, metadata, headers } = selectedUpload();
+    await refreshSingleUploadHeaders(headers);
     if (resumableSelected(file)) {
       paused = false;
       await resumableTransfer(file, metadata, headers, status);
@@ -162,7 +186,7 @@ form?.addEventListener('submit', async (event) => {
     const outcome = await uploadResponse(result);
     location.assign(`/files/${encodeURIComponent(outcome.id)}`);
   } catch (error) {
-    status.textContent = error instanceof Error ? error.message : 'Upload did not complete.';
+    status.textContent = singleUploadError(error);
   } finally {
     running = false;
     button.disabled = false;

@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
 import session from 'express-session';
 import RedisStore from 'connect-redis';
+import type { Request } from 'express';
+import { PortalRedisSessionStore } from '../../src/common/portal-session-store';
 import { createClient } from 'redis';
 import { CouchDbService } from '../../src/common/couchdb.service';
 import { UserRole } from '../../src/common/roles';
@@ -100,6 +102,23 @@ describe('real Redis 7 integration', { concurrency: false, timeout: 45000 }, () 
       const replay = await http.request(path, undefined, cookie);
       assert.equal(replay.status, 401, replay.body);
     }
+  });
+
+  it('rejects an in-flight session save after logout deletes the Redis record', async () => {
+    const http = await login();
+    const id = sessionId(http.cookie), key = 'sess:' + id;
+    const store = new PortalRedisSessionStore(client);
+    const record = await new Promise<session.SessionData>((resolve, reject) => store.get(id,
+      (error, data) => error || !data ? reject(error ?? new Error('Missing session')) : resolve(data)));
+    const request = { sessionID: id, sessionStore: store } as unknown as Request;
+    const loaded = store.createSession(request, record);
+    const dashboard = await http.request('/');
+    assert.equal((await http.request('/logout', { _csrf: formToken(dashboard.body) })).status, 302);
+    loaded.transfer = { preparationUsed: false, revision: 1 };
+    loaded.cookie.expires = new Date(Date.now() + 3_600_000);
+    await assert.rejects(new Promise<void>((resolve, reject) => loaded.save(error => error ? reject(error) : resolve())),
+      /expired, was revoked, or changed concurrently/);
+    assert.equal(await client.get(key), null);
   });
 
   it('fails startup promptly when Redis is unavailable instead of retrying forever', async () => {

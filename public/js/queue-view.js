@@ -5,9 +5,9 @@ function mountUploadQueue(element) {
   const picker = finder('queue-files'), add = finder('queue-add'), pause = finder('queue-pause');
   const start = finder('queue-start'), status = finder('queue-status'), progress = finder('queue-progress');
   const summary = finder('queue-summary'), list = finder('queue-rows'), template = finder('upload-queue-row');
-  const single = finder('single-upload-controls');
+  const single = finder('single-upload-controls'), signIn = finder('queue-sign-in');
   const owner = element.dataset.owner, storageKey = 'portal-upload-queue:v1:' + owner;
-  const csrf = element.elements._csrf.value;
+  let csrf = element.elements._csrf.value, expiresAt = 0, preparation = false;
   const formatter = new Intl.NumberFormat();
   const rows = new Map();
   let hasher;
@@ -16,13 +16,34 @@ function mountUploadQueue(element) {
   const endpoint = id => '/uploads/' + encodeURIComponent(id);
   const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
   const digestBytes = async bytes => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
-  const request = async (url, method, content, headers = {}) => uploadResponse(await fetch(url, {
-    method, headers: { 'x-csrf-token': csrf, ...headers }, ...(content === undefined ? {} : { body: content }),
-  }));
+  async function request(url, method, content, headers = {}) {
+    try {
+      const response = await fetch(url, { method, cache: 'no-store', redirect: 'error',
+        headers: { 'x-csrf-token': csrf, ...headers }, ...(content === undefined ? {} : { body: content }) });
+      const data = await uploadResponse(response);
+      const deadline = Number(response.headers.get('X-Portal-Session-Expires'));
+      if (deadline > 0) expiresAt = deadline;
+      return data;
+    } catch (error) {
+      if (!needsUploadSignIn(error)) throw error;
+      signIn.hidden = false;
+      queue.verified.clear();
+      throw new Error('Sign in again as the original account in a new tab, then return here and continue the queue.');
+    }
+  }
   const json = (url, data) => request(url, 'POST', JSON.stringify(data), { 'content-type': 'application/json' });
 
   async function fingerprint(file, paused, report) {
-    hasher ??= import('/uploads/hash/sha2.js');
+    if (file.size >= 1024 * 1024 * 1024 || expiresAt - Date.now() < 30 * 60_000) {
+      const status = await request('/uploads/session/prepare', 'POST');
+      expiresAt = status.expiresAt;
+      preparation ||= expiresAt - Date.now() > 60 * 60_000;
+    }
+    hasher ??= import('/uploads/hash/sha2.js').catch(async () => {
+      hasher = undefined;
+      await request('/uploads/session', 'GET');
+      throw new Error('File verification could not load. Reload Upload and reselect the original file.');
+    });
     const { sha256 } = await hasher;
     const hash = sha256.create();
     const block = 4 * 1024 * 1024;
@@ -39,12 +60,34 @@ function mountUploadQueue(element) {
     return hex(hash.digest());
   }
 
+  async function authenticated(action) {
+    const context = await request('/uploads/session', 'GET');
+    if (context.ownerId !== owner) {
+      signIn.hidden = false;
+      queue.verified.clear();
+      throw new Error('Sign in as the original account before continuing this queue.');
+    }
+    csrf = context.csrfToken;
+    expiresAt = context.expiresAt;
+    element.elements._csrf.value = csrf;
+    signIn.hidden = true;
+    try {
+      await action();
+    } finally {
+      if (preparation && signIn.hidden) {
+        // The server caps the preparation window even when a browser cannot end it.
+        await request('/uploads/session/end', 'POST').catch(() => {});
+      }
+      preparation = false;
+    }
+  }
+
   async function locked(action) {
     if (running) throw new Error('Finish the single-file operation before running the queue.');
-    if (!navigator.locks) return action();
+    if (!navigator.locks) return authenticated(action);
     return navigator.locks.request(storageKey, { ifAvailable: true }, lock => {
       if (!lock) throw new Error('This queue is already running in another tab.');
-      return action();
+      return authenticated(action);
     });
   }
 
@@ -143,10 +186,8 @@ function mountUploadQueue(element) {
           throw error;
         }
       },
-      status: async (id, { reservationKey } = {}) => uploadResponse(await fetch(endpoint(id), {
-        headers: { 'x-csrf-token': csrf, ...(reservationKey ? { 'x-upload-key': reservationKey } : {}) },
-        cache: 'no-store', redirect: 'error',
-      })),
+      status: (id, { reservationKey } = {}) => request(endpoint(id), 'GET', undefined,
+        reservationKey ? { 'x-upload-key': reservationKey } : {}),
       async chunk(id, offset, blob) {
         const digest = await digestBytes(await blob.arrayBuffer());
         return request(endpoint(id) + '/chunks/' + offset, 'PUT', blob,

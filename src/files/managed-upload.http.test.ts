@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, link, symlink, stat }
 import { promises as filesystem } from 'node:fs';
 import { mock } from 'node:test';
 import { request as httpRequest } from 'node:http';
+import { PassThrough } from 'node:stream';
 import { within } from '../../test/integration/support';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +21,7 @@ import { CouchDbService } from '../common/couchdb.service';
 import { FilesService } from './files.service';
 import { attachCsrfToken, csrfMiddleware } from '../common/csrf';
 import { configureViews } from '../common/views';
+import { PortalMemorySessionStore } from '../common/portal-session-store';
 import { ManagedStorage } from './managed-storage.service';
 import { UsersService } from '../users/users.service';
 import { tiffDocument, heicDocument } from '../../test/fixtures/documents';
@@ -67,7 +69,7 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
     await writeFile(join(managed,'.portal-storage.json'),JSON.stringify({schemaVersion:1,id:process.env.PORTAL_UPLOADS_STORAGE_ID}));
     store=new UploadStore();const hash=await bcrypt.hash(password,4);for(const role of ['owner','member','admin'])store.users.set(role,{_id:role,type:'user',username:role,email:`${role}@example.test`,role:role==='admin'?'admin':'member',isActive:true,passwordHash:hash,sessionVersion:0});
     app=await NestFactory.create<NestExpressApplication>({module:AppModule,providers:[{provide:CouchDbService,useValue:store}]},{logger:false,abortOnError:false});
-    app.use(session({secret:randomUUID(),resave:false,saveUninitialized:false,cookie:{maxAge:3600000},store:new session.MemoryStore()}));app.use(express.urlencoded({extended:false}));app.use(attachCsrfToken);app.use(csrfMiddleware);configureViews(app);
+    app.use(session({secret:randomUUID(),resave:false,saveUninitialized:false,cookie:{maxAge:3600000},store:new PortalMemorySessionStore()}));app.use(express.urlencoded({extended:false}));app.use(attachCsrfToken);app.use(csrfMiddleware);configureViews(app);
     app.useGlobalPipes(new ValidationPipe({whitelist:true,forbidNonWhitelisted:true,transform:true}));
     await app.get(FilesService).initializeStorage();await app.listen(0,'127.0.0.1');url=await app.getUrl();
   });
@@ -101,6 +103,172 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
 
 
 
+
+
+  it('7N renews one-hour authentication for advancing chunks across a multi-hour queue', async () => {
+    const minute = 60_000;
+    let now = Math.floor(Date.now() / 1000) * 1000;
+    mock.method(Date, 'now', () => now);
+    await confirm();
+    const owner = await actor();
+    const initial = now;
+    const expires = (headers: Headers) => Date.parse(/Expires=([^;]+)/i.exec(headers.get('set-cookie') ?? '')?.[1] ?? '');
+    for (let i = 0; i < 4; i++) {
+      const entry = await owner.client.request('/uploads/intents', { title: 'Queue file ' + i, originalFilename: 'queued.txt',
+        description: '', sizeBytes: '3', protocol: 'chunks-v1', idempotencyKey: randomUUID() }, 'POST', owner.csrf);
+      assert.equal(entry.status, 201, entry.body);
+      const { id } = JSON.parse(entry.body);
+      now += 40 * minute;
+      const chunk = () => fetch(url + '/uploads/' + id + '/chunks/0', {
+        method: 'PUT', headers: { cookie: owner.client.cookie, 'x-csrf-token': owner.csrf, 'content-type': 'application/octet-stream',
+          'x-chunk-sha256': createHash('sha256').update('abc').digest('hex') }, body: 'abc',
+      });
+      const accepted = await chunk();
+      assert.equal(accepted.status, 200, await accepted.clone().text());
+      assert.equal(expires(accepted.headers), now + 60 * minute);
+      assert.equal((await accepted.json() as any).offset, 3);
+      now += 16 * minute;
+      const replay = await chunk();
+      assert.equal(replay.status, 200, await replay.clone().text());
+      assert.equal(replay.headers.get('set-cookie'), null, 'Already acknowledged bytes must not renew the login');
+      now += minute;
+      const completion = await owner.client.request('/uploads/' + id + '/complete',
+        { sha256: createHash('sha256').update('abc').digest('hex') }, 'POST', owner.csrf);
+      assert.equal(completion.status, 200, completion.body);
+      assert.equal(expires(completion.headers), now + 60 * minute);
+    }
+    assert.ok(now - initial > 150 * minute);
+    now += 59 * minute;
+    const context = await owner.client.request('/uploads/session');
+    assert.equal(context.status, 200);
+    assert.equal(context.headers.get('set-cookie'), null);
+    now += 2 * minute;
+    assert.equal((await owner.client.request('/uploads/session')).status, 401);
+  });
+
+  it('7N grants one bounded local preparation window and preserves idle expiry', async () => {
+    const minute = 60_000;
+    let now = Math.floor(Date.now() / 1000) * 1000;
+    mock.method(Date, 'now', () => now);
+    await confirm();
+    const owner = await actor(), idle = await actor('member');
+    const started = now;
+    const prepare = () => owner.client.request('/uploads/session/prepare', {}, 'POST', owner.csrf);
+    assert.equal((await owner.client.request('/uploads/session/prepare', {}, 'POST', 'wrong')).status, 403);
+    const planned = await prepare();
+    assert.equal(planned.status, 200, planned.body);
+    assert.equal(JSON.parse(planned.body).expiresAt, started + 120 * minute);
+    now += 70 * minute;
+    assert.equal((await idle.client.request('/')).status, 401);
+    const duplicate = await prepare();
+    assert.equal(JSON.parse(duplicate.body).expiresAt, started + 120 * minute);
+    assert.equal(duplicate.headers.get('set-cookie'), null);
+    now += 51 * minute;
+    assert.equal((await owner.client.request('/uploads/session')).status, 401);
+    assert.equal(store.files.size, 0, 'Hash preparation must not create any reservations');
+  });
+
+  it('7N ending a preparation restores at most one hour and does not mint a new preparation credit', async () => {
+    const minute = 60_000;
+    let now = Math.floor(Date.now() / 1000) * 1000;
+    mock.method(Date, 'now', () => now);
+    await confirm();
+    const owner = await actor();
+    const postSession = (action: string) => owner.client.request('/uploads/session/' + action, {}, 'POST', owner.csrf);
+    assert.equal((await postSession('prepare')).status, 200);
+    now += 5 * minute;
+    const finished = await postSession('end');
+    assert.equal(finished.status, 200, finished.body);
+    assert.equal(JSON.parse(finished.body).expiresAt, now + 60 * minute);
+    now += 50 * minute;
+    assert.equal(JSON.parse((await postSession('prepare')).body).expiresAt, now + 10 * minute);
+    assert.equal(JSON.parse((await postSession('end')).body).expiresAt, now + 10 * minute);
+    now += 11 * minute;
+    assert.equal((await owner.client.request('/uploads/session')).status, 401);
+  });
+
+  it('7N a verified original-protocol publication returns to one hour and replenishes preparation credit', async () => {
+    const minute = 60_000;
+    let now = Math.floor(Date.now() / 1000) * 1000;
+    mock.method(Date, 'now', () => now);
+    await confirm();
+    const owner = await actor(), entry = await intent(owner, 3);
+    assert.equal(entry.status, 201, entry.body);
+    const id = JSON.parse(entry.body).id;
+    const published = await owner.client.request('/uploads/' + id + '/content', Buffer.from('abc'), 'PUT', owner.csrf);
+    assert.equal(published.status, 200, published.body);
+    assert.equal(JSON.parse((await owner.client.request('/uploads/session')).body).expiresAt, now + 60 * minute);
+    now += minute;
+    const next = await owner.client.request('/uploads/session/prepare', {}, 'POST', owner.csrf);
+    assert.equal(next.status, 200, next.body);
+    assert.equal(JSON.parse(next.body).expiresAt, now + 120 * minute);
+  });
+
+  it('7N a fresh login by the same owner reconciles progress after revocation with a new CSRF token', async () => {
+    await confirm();
+    const first = await actor(), other = await actor('member');
+    const entry = await first.client.request('/uploads/intents', { title: 'Revocation recovery', originalFilename: 'resume.txt',
+      description: '', sizeBytes: '3', protocol: 'chunks-v1', idempotencyKey: randomUUID() }, 'POST', first.csrf);
+    assert.equal(entry.status, 201, entry.body);
+    const id = JSON.parse(entry.body).id, sha256 = createHash('sha256').update('abc').digest('hex');
+    const accepted = await fetch(url + '/uploads/' + id + '/chunks/0', {
+      method: 'PUT', headers: { cookie: first.client.cookie, 'x-csrf-token': first.csrf, 'content-type': 'application/octet-stream',
+        'x-chunk-sha256': sha256 }, body: 'abc',
+    });
+    assert.equal(accepted.status, 200);
+    store.users.get('owner').sessionVersion++;
+    assert.equal((await first.client.request('/uploads/session')).status, 401);
+    assert.equal((await other.client.request('/uploads/' + id)).status, 404);
+    assert.equal((await other.client.request('/uploads/' + id, undefined, 'DELETE', other.csrf)).status, 404);
+    const fresh = await actor();
+    const context = await fresh.client.request('/uploads/session');
+    assert.equal(context.status, 200, context.body);
+    assert.match(context.headers.get('cache-control') ?? '', /no-store/);
+    assert.equal(JSON.parse(context.body).ownerId, 'owner');
+    assert.notEqual(JSON.parse(context.body).csrfToken, first.csrf);
+    assert.equal(JSON.parse((await fresh.client.request('/uploads/' + id)).body).offset, 3);
+    const complete = '/uploads/' + id + '/complete';
+    assert.equal((await fresh.client.request(complete, { sha256 }, 'POST', first.csrf)).status, 403);
+    const completed = await fresh.client.request(complete, { sha256 }, 'POST', JSON.parse(context.body).csrfToken);
+    assert.equal(completed.status, 200, completed.body);
+    assert.equal(store.files.get(id).upload.sessionVersion, 0, 'Recovery must not rewrite the reservation version');
+    assert.equal(store.files.get(id).upload.state, 'committed');
+  });
+
+
+  it('7N an authorized download can finish after expiry and revocation while each new request must authorize', async () => {
+    await confirm();
+    const owner = await actor(), id = await upload(owner, Buffer.from('abcdef'));
+    let now = Date.now();
+    mock.method(Date, 'now', () => now);
+    const download = new PassThrough();
+    const stream = mock.method(app.get(FilesService), 'readFileStream',
+      async () => ({ stream: download as unknown as Awaited<ReturnType<FilesService['readFileStream']>>['stream'], size: 6 }));
+    try {
+      const receiving = fetch(url + '/download/' + id, { headers: { cookie: owner.client.cookie } });
+      download.write('abc');
+      const response = await within(receiving, 5000, 'Download headers did not arrive');
+      assert.equal(response.status, 200);
+      const reader = response.body!.getReader();
+      assert.equal(Buffer.from((await reader.read()).value!).toString(), 'abc');
+      store.users.get('owner').sessionVersion++;
+      now += 61 * 60_000;
+      assert.equal((await fetch(url + '/download/' + id, {
+        headers: { cookie: owner.client.cookie, range: 'bytes=3-' },
+      })).status, 401);
+      download.end('def');
+      assert.equal(Buffer.from((await reader.read()).value!).toString(), 'def');
+      assert.equal((await reader.read()).done, true);
+    } finally {
+      download.destroy();
+      stream.mock.restore();
+    }
+    const fresh = await actor();
+    const recovered = await fetch(url + '/download/' + id, { headers: { cookie: fresh.client.cookie, range: 'bytes=3-' } });
+    assert.equal(recovered.status, 200, 'Existing Portal downloads restart from byte zero even with Range');
+    assert.equal(recovered.headers.get('content-range'), null);
+    assert.equal(await recovered.text(), 'abcdef');
+  });
 
   function dashboardMetric(body: string, section: string, key: string) {
     const card = new RegExp('<section[^>]*id="' + section + '"[^>]*>([\\s\\S]*?)</section>').exec(body)?.[1];

@@ -13,6 +13,8 @@ import { CouchDbService } from './common/couchdb.service';
 import { installRequestLimits } from './common/request-limits';
 import { configureViews } from './common/views';
 import { FilesService } from './files/files.service';
+import { PortalMemorySessionStore, PortalRedisSessionStore } from './common/portal-session-store';
+import { normalSessionAge } from './common/transfer-session';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
@@ -69,8 +71,7 @@ async function bootstrap() {
     }
   }
 
-  const RedisStore = require('connect-redis').default;
-  const sessionStore = allowMemoryFallback ? new session.MemoryStore() : new RedisStore({ client: redisClient, logErrors: true });
+  const sessionStore = allowMemoryFallback ? new PortalMemorySessionStore() : new PortalRedisSessionStore(redisClient);
 
   app.use(
     session.default({
@@ -82,7 +83,7 @@ async function bootstrap() {
         httpOnly: true,
         sameSite: 'lax',
         secure: isProduction,
-        maxAge: 60 * 60 * 1000,
+        maxAge: normalSessionAge,
       },
       proxy: true,
     }),

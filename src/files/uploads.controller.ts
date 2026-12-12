@@ -3,6 +3,7 @@ import { Request, Response } from 'express';
 import { dirname, join } from 'node:path';
 import { AuthGuard, BrowserPage } from '../common/guards/auth.guard';
 import { AdminGuard } from '../common/guards/admin.guard';
+import { sessionExpiry, updateTransferSession } from '../common/transfer-session';
 import { ManagedStorage } from './managed-storage.service';
 import { CompleteUploadDto, FileLifecycleDto, FileProjectDto, RecyclePolicyDto, SharingDto, UploadIntentDto, UploadPolicyDto } from './upload.dto';
 @Controller()
@@ -18,6 +19,22 @@ export class UploadsController {
     },
     @Res()
     res: Response) { return res.render('uploads', { title: 'Upload a file', user: req.session.user, extensions: this.storage.extensions, ownerId: req.session.user.id, invSysUpload: req.query.project === 'invsys' }); }
+  @Get('uploads/session')
+  uploadSession(@Req() req: Request, @Res() res: Response) {
+    const session = req.session as typeof req.session & { user: { id: string }; csrfToken: string };
+    return res.set('Cache-Control', 'private, no-store').json({ ownerId: session.user.id, csrfToken: session.csrfToken, expiresAt: sessionExpiry(session) });
+  }
+  @Post('uploads/session/prepare')
+  @HttpCode(200)
+  async prepareSession(@Req() req: Request) {
+    if (!this.storage.configured) throw new ConflictException('Managed uploads are disabled');
+    return { expiresAt: await updateTransferSession(req, 'prepare') };
+  }
+  @Post('uploads/session/end')
+  @HttpCode(200)
+  async endSession(@Req() req: Request) {
+    return { expiresAt: await updateTransferSession(req, 'end') };
+  }
   @Get('uploads/hash/:module')
   hashModule(@Param('module') module: string, @Res() res: Response) {
     if (!['sha2.js', '_md.js', '_u64.js', 'utils.js'].includes(module)) throw new NotFoundException();
@@ -32,13 +49,17 @@ export class UploadsController {
     @Body()
     dto: UploadIntentDto) { return this.storage.reserve(dto, req); }
   @Put('uploads/:id/content')
-  content(
+  async content(
     @Param('id')
     id: string,
     @Req()
     req: Request & {
       session?: any;
-    }) { return this.storage.receive(id, req); }
+    }) {
+    const { acceptedBytes, ...result } = await this.storage.receive(id, req);
+    await updateTransferSession(req, acceptedBytes > 0 ? 'complete' : 'end');
+    return result;
+  }
   @Put('uploads/:id/chunks/:offset')
   chunk(@Param('id') id: string, @Param('offset') offset: string, @Req() req: Request & { session?: any }) {
     return this.storage.receiveChunk(id, offset, req);

@@ -75,12 +75,43 @@ describe('persistent managed uploads using real CouchDB and Redis',{concurrency:
     assert.equal(reserved.status, 201, await reserved.clone().text());
     const { id } = await reserved.json() as { id: string };
     ids.add(id);
-    const chunk = await fetch(app.url + '/uploads/' + id + '/chunks/0', {
-      method: 'PUT', headers: { cookie: first.client.cookie, 'x-forwarded-proto': 'https',
-        'x-csrf-token': first.csrf, 'content-type': 'application/octet-stream',
-        'x-chunk-sha256': createHash('sha256').update(prefix).digest('hex') }, body: new Uint8Array(prefix),
-    });
-    assert.equal(chunk.status, 200, await chunk.text());
+    const redis = createClient({ url: dependencyUrl('REDIS_URL') });
+    await redis.connect();
+    try {
+      const sessionKey = 'sess:' + sessionId(first.client.cookie);
+      const initialRecord = await redis.get(sessionKey);
+      assert.ok(initialRecord);
+      const record = JSON.parse(initialRecord.toString());
+      const nearExpiry = Math.floor((Date.now() + 20 * 60_000) / 1000) * 1000;
+      record.cookie.expires = new Date(nearExpiry).toISOString();
+      await redis.set(sessionKey, JSON.stringify(record), { PXAT: nearExpiry });
+      const context = await first.client.request('/uploads/session');
+      assert.equal(context.status, 200, context.body);
+      assert.equal(JSON.parse(context.body).expiresAt, nearExpiry);
+      assert.equal(context.headers.get('set-cookie'), null);
+      assert.equal(await redis.pExpireTime(sessionKey), nearExpiry);
+      const before = Date.now();
+      const chunk = await fetch(app.url + '/uploads/' + id + '/chunks/0', {
+        method: 'PUT', headers: { cookie: first.client.cookie, 'x-forwarded-proto': 'https',
+          'x-csrf-token': first.csrf, 'content-type': 'application/octet-stream',
+          'x-chunk-sha256': createHash('sha256').update(prefix).digest('hex') }, body: new Uint8Array(prefix),
+      });
+      assert.equal(chunk.status, 200, await chunk.text());
+      const header = chunk.headers.get('set-cookie') ?? '';
+      assert.match(header, /HttpOnly/i);
+      assert.match(header, /Secure/i);
+      assert.match(header, /SameSite=Lax/i);
+      const renewed = Date.parse(/Expires=([^;]+)/i.exec(header)?.[1] ?? '');
+      const renewedRecord = await redis.get(sessionKey);
+      assert.ok(renewedRecord);
+      const persisted = JSON.parse(renewedRecord.toString());
+      assert.ok(renewed >= before + 3_599_000 && renewed <= Date.now() + 3_600_000);
+      assert.equal(Date.parse(persisted.cookie.expires), renewed);
+      assert.equal(await redis.pExpireTime(sessionKey), renewed);
+      assert.equal(persisted.csrfToken, first.csrf);
+    } finally {
+      await redis.quit();
+    }
     const journal = await doc('portal_files', id);
     const path = join(root, 'staging', journal.storedFilename);
     assert.equal((await stat(path)).size, prefix.length);

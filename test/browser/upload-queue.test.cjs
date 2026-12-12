@@ -27,6 +27,8 @@ async function uploadFixture() {
   const pendingChunks = new Map();
   const failedChunks = new Set();
   const errors = [];
+  const sessions = new Map();
+  const authEvents = [];
   const html = { 'content-type': 'text/html; charset=utf-8',
     'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'" };
   const server = createServer(async (req, res) => {
@@ -46,7 +48,8 @@ async function uploadFixture() {
       }
       if (path === '/uploads') {
         const ownerId = searchParams.get('owner');
-        return send(200, html, '<!doctype html><link rel="stylesheet" href="/css/styles.css">' + template({ ownerId, csrfToken: 'fixture-csrf' }));
+        return send(200, { ...html, 'set-cookie': 'fixture-owner=' + encodeURIComponent(ownerId) + '; Path=/' },
+          '<!doctype html><link rel="stylesheet" href="/css/styles.css">' + template({ ownerId, csrfToken: 'fixture-csrf' }));
       }
       if (path.startsWith('/files/')) {
         const row = uploads.get(path.split('/').at(-1));
@@ -54,7 +57,18 @@ async function uploadFixture() {
         return send(200, html, '<!doctype html><title>Completed file</title><p id="published-digest">' + row.digest + '</p>');
       }
 
-      assert.equal(req.headers['x-csrf-token'], 'fixture-csrf');
+      const owner = decodeURIComponent(/fixture-owner=([^;]+)/.exec(req.headers.cookie || '')?.[1] || '');
+      const auth = sessions.get(owner) || { owner, csrf: 'fixture-csrf', minutes: 60 };
+      if (auth.expired) return json(req.method === 'GET' ? 401 : 403, { statusCode: req.method === 'GET' ? 401 : 403, code: 'INVALID_CSRF', message: 'Invalid or missing CSRF token' });
+      const expiresAt = Date.now() + auth.minutes * 60_000;
+      if (path === '/uploads/session' && req.method === 'GET') return json(200, { ownerId: auth.owner, csrfToken: auth.csrf, expiresAt });
+      assert.equal(req.headers['x-csrf-token'], auth.csrf);
+      if (path === '/uploads/session/prepare' || path === '/uploads/session/end') {
+        authEvents.push({ owner, action: path.split('/').at(-1) });
+        if (path.endsWith('/prepare')) auth.minutes = 120;
+        return json(200, { expiresAt: Date.now() + auth.minutes * 60_000 });
+      }
+      if (sessions.has(owner)) authEvents.push({ owner, action: 'resume-request', csrf: req.headers['x-csrf-token'] });
       const parts = [];
       for await (const part of req) parts.push(part);
       const body = Buffer.concat(parts);
@@ -130,7 +144,8 @@ async function uploadFixture() {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   return {
-    url: 'http://127.0.0.1:' + server.address().port, uploads, events, holdFirstChunk, errors,
+    url: 'http://127.0.0.1:' + server.address().port, uploads, events, holdFirstChunk, errors, authEvents,
+    auth: (owner, context) => sessions.set(owner, context),
     failFirstChunkResponse: name => failedChunks.add(name),
     expect: files => files.forEach(file => expectedFiles.set(file.name, file)),
     async close() {
@@ -335,6 +350,44 @@ it('active cancellation waits for the acknowledged chunk and leaves the next ite
     await waitForLinks(page, 1);
     assert.deepEqual(actions(files[1].name), ['reserve', 0, 'complete']);
     assert.equal(await page.evaluate("document.querySelector('[data-remove]').textContent"), 'Clear completed item');
+  } finally {
+    release();
+    await page.close();
+  }
+});
+
+it('an expired queue uses fresh owner-bound CSRF and resumes the same reservation and offset in the same browser tab', async () => {
+  const name = 'auth-recovery.txt', owner = 'queue-auth-recovery';
+  const files = filesFixture([name, chunkBytes + 3, 72], ['after-auth-recovery.txt', 9, 11]);
+  fixture.expect(files);
+  fixture.auth(owner, { owner, csrf: 'fixture-csrf', minutes: 10 });
+  const release = fixture.holdFirstChunk(name);
+  const page = await openQueue(owner);
+  try {
+    await pick(page, '#queue-files', files);
+    await click(page, '#queue-start');
+    await until(() => actions(name).includes(0), 'First chunk did not reach the server');
+    assert.equal(fixture.authEvents.filter(event => event.owner === owner && event.action === 'prepare').length, 1);
+    fixture.auth(owner, { expired: true });
+    release();
+    await until(() => page.evaluate("document.getElementById('queue-status').textContent.includes('Sign in again')"),
+      'Queue did not explain the need to sign in again');
+    assert.deepEqual(actions(name), ['reserve', 0]);
+    assert.deepEqual(actions(files[1].name), []);
+
+    fixture.auth(owner, { owner: 'another-account', csrf: 'other-token', minutes: 60 });
+    await click(page, '#queue-start');
+    await until(() => page.evaluate("document.getElementById('queue-status').textContent.includes('original account')"),
+      'Different account was not refused');
+    assert.deepEqual(actions(name), ['reserve', 0]);
+
+    fixture.auth(owner, { owner, csrf: 'new-queue-csrf', minutes: 60 });
+    await click(page, '#queue-start');
+    await waitForLinks(page, 2);
+    assert.deepEqual(actions(name), ['reserve', 0, 'status', chunkBytes, 'complete']);
+    assert.deepEqual(actions(files[1].name), ['reserve', 0, 'complete']);
+    assert.ok(fixture.authEvents.some(event => event.owner === owner && event.action === 'resume-request' && event.csrf === 'new-queue-csrf'));
+    assert.equal(await page.evaluate('location.href'), page.url);
   } finally {
     release();
     await page.close();

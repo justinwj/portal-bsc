@@ -35,7 +35,7 @@ export function csrfMiddleware(req: Request & { session?: any }, _res: Response,
       : '';
 
   if (!expected || actual !== expected) {
-    return next(new ForbiddenException('Invalid or missing CSRF token'));
+    return next(new ForbiddenException({ statusCode: 403, code: 'INVALID_CSRF', message: 'Invalid or missing CSRF token', error: 'Forbidden' }));
   }
 
   // The token is middleware metadata, not a DTO field. Preserve strict DTO validation.

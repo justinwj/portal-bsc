@@ -9,6 +9,7 @@ import { CouchDbService, pendingUploadPageSize, type FileRecord, type UserRecord
 import { isAccessibleAccount } from '../common/account-state';
 import { collectUsage, defaultPortalSettings, formatGB, parseStorageLimit, pendingUploadStates, validateManagedCharge, validatePortalSettings, validateStorageLimit } from '../common/quota-policy';
 import { UsersService } from '../users/users.service';
+import { sessionExpiry, transferLoginRequired, updateTransferSession } from '../common/transfer-session';
 import { SessionUser } from '../common/roles';
 import { UploadIntentDto, UploadPolicyDto } from './upload.dto';
 import { uploadExtension, uploadExtensions, validateUploadContent } from './upload-types';
@@ -568,14 +569,15 @@ export class ManagedStorage implements OnModuleDestroy {
   }, file: ManagedFile) {
     if (!file.upload.chunks && createHash('sha256').update(req.sessionID).digest('hex') !== file.upload.sessionDigest)
       throw new ForbiddenException('Use the original current login for this upload');
-    return this.currentSession(req, file.uploadedByUserId, file.upload.sessionVersion);
+    const version = file.upload.chunks ? req.session.user.sessionVersion ?? 0 : file.upload.sessionVersion;
+    return this.currentSession(req, file.uploadedByUserId, version);
   }
 
   private async currentSession(req: UploadRequest, ownerId: string, version: number) {
     const current: any = await new Promise((resolve, reject) => req.sessionStore.get(req.sessionID, (error, session) => error ? reject(error) : resolve(session)));
     if (!current?.user || current.user.id !== ownerId || (current.user.sessionVersion ?? 0) !== version
-      || new Date(current.cookie?.expires ?? 0).getTime() <= Date.now()) {
-      throw new ForbiddenException('The login expired or was revoked');
+      || !(sessionExpiry(current) > Date.now())) {
+      throw transferLoginRequired();
     }
     return this.account(ownerId, version);
   }
@@ -617,6 +619,7 @@ export class ManagedStorage implements OnModuleDestroy {
         throw new BadRequestException('A raw uncompressed file body is required');
       if (this.workers.size >= 2 || [...this.workers.keys()].some(key => key.startsWith(file.uploadedByUserId + '\0')))
         throw new ConflictException('An upload is already active; try again later');
+      if (file.sizeBytes > 0) await updateTransferSession(req, 'prepare');
       file.upload.state = 'receiving';
       file = await this.save('portal_files', file);
       this.workers.set(file.uploadedByUserId + '\0' + id, { abort, done: finished });
@@ -670,7 +673,7 @@ export class ManagedStorage implements OnModuleDestroy {
         file = await this.publishPrepared(file!, actor, req);
       });
       await this.users.coordinateStorage(() => this.deliver(file!));
-      return { id, state: 'committed' };
+      return { id, state: 'committed', acceptedBytes: file!.sizeBytes };
     }
     catch (error) {
       let closed = true;
@@ -1022,11 +1025,13 @@ export class ManagedStorage implements OnModuleDestroy {
         }
         await handle.sync();
         await this.checkpoint('chunk-synced', file);
-        return this.users.coordinateStorage(async () => {
+        const accepted = await this.users.coordinateStorage(async () => {
           await this.checkChunkCapacity(file, req);
           file.upload.chunks!.offset = position + length;
           return this.uploadStatus(await this.save('portal_files', file));
         });
+        await updateTransferSession(req, 'progress');
+        return accepted;
       } finally {
         await this.closeUploadHandle(handle);
       }
@@ -1042,6 +1047,7 @@ export class ManagedStorage implements OnModuleDestroy {
       if (!['reserved', 'receiving'].includes(current.upload.state) || current.upload.chunks!.offset !== current.sizeBytes) {
         throw new ConflictException('The entire upload must be accepted before completion');
       }
+      if (current.sizeBytes > 0) await updateTransferSession(req, 'prepare');
       let { file, handle } = await this.openChunkStaging(current);
       try {
         const info = await handle.stat({ bigint: true });
@@ -1058,7 +1064,7 @@ export class ManagedStorage implements OnModuleDestroy {
       } finally {
         await this.closeUploadHandle(handle);
       }
-      return this.users.coordinateStorage(async () => {
+      const completed = await this.users.coordinateStorage(async () => {
         const actor = await this.checkChunkCapacity(file, req);
         file.upload.state = 'prepared';
         file = await this.save('portal_files', file);
@@ -1071,6 +1077,8 @@ export class ManagedStorage implements OnModuleDestroy {
           throw error;
         }
       });
+      await updateTransferSession(req, current.sizeBytes > 0 ? 'complete' : 'end');
+      return completed;
     }, true);
   }
 
