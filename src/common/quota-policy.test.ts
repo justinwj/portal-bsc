@@ -45,3 +45,23 @@ it('reports unknown or conflicting upload state and reservation sizes as incompl
   const {collectUsage}=require('./quota-policy'),base={_id:'a',type:'file',storageScope:'portal-managed',schemaVersion:2,sizeBytes:3,uploadedByUserId:'u',upload:{state:'reserved',reservedBytes:'3',declaredBytes:'3'}};
   for(const files of [[{...base,upload:{...base.upload,state:'unknown'}}],[{...base,upload:{...base.upload,reservedBytes:'2'}}],[base,{...base,upload:{...base.upload,state:'aborted'}}]])assert.equal(collectUsage(files,[{_id:'u',type:'user'}]).complete,false);
 });
+
+it('produces exact owner category totals and counts valid unfinished journals once', () => {
+  const { collectUsage } = require('./quota-policy');
+  const users = [{ _id: 'one', type: 'user' }, { _id: 'two', type: 'user' }];
+  const file = (id: string, owner: string, state: string, bytes: number) => ({
+    _id: id, type: 'file', storageScope: 'portal-managed', schemaVersion: 2, uploadedByUserId: owner,
+    sizeBytes: bytes, upload: { state, declaredBytes: String(bytes), reservedBytes: String(bytes) },
+  });
+  const current = file('open', 'one', 'cleanup-pending', 21);
+  const result = collectUsage([
+    file('committed', 'one', 'committed', 7), current, { ...current },
+    file('bin', 'one', 'purging', 9), file('zero', 'one', 'quarantined', 0),
+    file('closed', 'one', 'aborted', 200), file('purged', 'one', 'purged', 300),
+    file('other', 'two', 'reserved', 100),
+  ], users);
+  assert.deepEqual(result.perUserBreakdown.get('one'), { committedBytes: 7n, reservedBytes: 21n, recycledBytes: 9n, pendingUploads: 2 });
+  assert.deepEqual(result.perUserBreakdown.get('two'), { committedBytes: 0n, reservedBytes: 100n, recycledBytes: 0n, pendingUploads: 1 });
+  assert.equal(result.perUser.get('one'), 37n);
+  assert.equal(result.knownBytes, 137n);
+});

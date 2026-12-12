@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { isAbsolute, join, resolve, posix, win32 } from 'node:path';
 import { Request } from 'express';
 import type { } from 'express-session';
-import { CouchDbService, pendingUploadPageSize } from '../common/couchdb.service';
+import { CouchDbService, pendingUploadPageSize, type FileRecord, type UserRecord } from '../common/couchdb.service';
 import { isAccessibleAccount } from '../common/account-state';
 import { collectUsage, defaultPortalSettings, formatGB, parseStorageLimit, pendingUploadStates, validateManagedCharge, validatePortalSettings, validateStorageLimit } from '../common/quota-policy';
 import { UsersService } from '../users/users.service';
@@ -456,24 +456,34 @@ export class ManagedStorage implements OnModuleDestroy {
     return key === undefined ? read() : this.users.coordinateStorage(read);
   }
   async lookup(id: string) { return this.document('portal_files', id); }
-  async canRead(file: any, user: SessionUser) {
+  async canRead(file: FileRecord, user: SessionUser) {
+    return this.checkReadAccess(file, user, id => this.users.findById(id), () => this.roots());
+  }
+
+  listingAccess(user: SessionUser, accounts: ReadonlyMap<string, UserRecord>) {
+    let roots: Promise<void> | undefined;
+    return (file: FileRecord) => this.checkReadAccess(file, user, id => accounts.get(id), () => roots ??= this.roots());
+  }
+
+  private async checkReadAccess(file: FileRecord, user: SessionUser,
+    findAccount: (id: string) => UserRecord | null | undefined | Promise<UserRecord | null>, checkRoots: () => Promise<void>) {
     if (!this.root || file.schemaVersion !== 2)
       return false;
     this.valid(file);
     if (file.upload.state !== 'committed')
       return false;
     try {
-      await this.roots();
+      await checkRoots();
     }
     catch {
       throw this.unavailable();
     }
-    const actor = await this.users.findById(user.id);
+    const actor = await findAccount(user.id);
     if (!isAccessibleAccount(actor) || (actor.sessionVersion ?? 0) !== (user.sessionVersion ?? 0))
       return false;
     if (file.uploadedByUserId === user.id)
       return true;
-    const owner = await this.users.findById(file.uploadedByUserId);
+    const owner = await findAccount(file.uploadedByUserId);
     if (!isAccessibleAccount(owner) || file.shareOwnerVersion !== (owner.sessionVersion ?? 0)) return false;
     const visibility = managedVisibility(file);
     return visibility === 'all-members' || (visibility === 'selected-members' && file.sharedWithUserIds.includes(user.id) && file.shareVersions?.[user.id] === (actor.sessionVersion ?? 0));

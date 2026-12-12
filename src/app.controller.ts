@@ -3,21 +3,19 @@ import { Request, Response } from 'express';
 import { AuthGuard, BrowserPage } from './common/guards/auth.guard';
 import { isProjectId, projectLabels } from './common/projects';
 import { FilesService } from './files/files.service';
+import { DashboardService } from './dashboard.service';
 
 @Controller()
 @UseGuards(AuthGuard)
 export class AppController {
-  constructor(private readonly filesService: FilesService) {}
+  constructor(private readonly filesService: FilesService, private readonly dashboardService: DashboardService) {}
 
   @BrowserPage()
   @Get('/')
   async dashboard(@Req() req: Request & { session?: any }, @Res() res: Response) {
-    const files = await this.filesService.listFilesForUser(req.session.user,{ip:req.ip,userAgent:req.get('user-agent')});
-    return res.render('dashboard', {
-      title: 'Dashboard',
-      user: req.session.user,
-      files,
-    });
+    const user = req.session.user;
+    const overview = await this.dashboardService.overview(user, { ip: req.ip, userAgent: req.get('user-agent') });
+    return res.set('Cache-Control', 'private, no-store').render('dashboard', { title: 'Dashboard', user, ...overview });
   }
 
   @BrowserPage()

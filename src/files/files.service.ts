@@ -2,7 +2,7 @@ import { Injectable, InternalServerErrorException, NotFoundException, Optional }
 import { constants, promises as fs, ReadStream } from 'fs';
 import { FileHandle } from 'fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'path';
-import { CouchDbService, FileRecord } from '../common/couchdb.service';
+import { CouchDbService, FileRecord, UserRecord } from '../common/couchdb.service';
 import { SessionUser, UserRole } from '../common/roles';
 import { ManagedStorage } from './managed-storage.service';
 import { createHash } from 'node:crypto';
@@ -17,8 +17,8 @@ export class FilesService {
   private isManaged(file:FileRecord){return file.schemaVersion!==undefined||file.accessModel!==undefined||file._id?.startsWith('upload-');}
   noteDownloadFailure(file:FileRecord){if(this.isManaged(file))this.managed?.invalidate();}
   private presented(file:FileRecord,_user:SessionUser){return this.isManaged(file)?{...file,accessCategory:visibilityLabel(managedVisibility(file))}:file;}
-  private async canRead(file: FileRecord, user: SessionUser) {
-    if(this.isManaged(file))return !!this.managed&&this.managed.canRead(file,user);
+  private async canRead(file: FileRecord, user: SessionUser, managedAccess?: (file: FileRecord) => Promise<boolean>) {
+    if (this.isManaged(file)) return managedAccess ? managedAccess(file) : !!this.managed && this.managed.canRead(file, user);
     return file.visibility === 'public' || (Array.isArray(file.allowedRoles) && file.allowedRoles.includes(user.role));
   }
 
@@ -26,6 +26,30 @@ export class FilesService {
     const files = await this.couchDbService.listFiles();
     const visible:FileRecord[]=[];
     for(const file of files)if((!project || (this.isManaged(file) && file.project?.id === project)) && await this.canRead(file,user)){if(this.isManaged(file))await this.managed!.auditAdministratorRead(file,user,context);visible.push(this.presented(file,user));}
+    return visible;
+  }
+
+  async recentFilesForUser(user: SessionUser, files: FileRecord[], accounts: ReadonlyMap<string, UserRecord>,
+    context: { ip?: string; userAgent?: string }) {
+    const limit = 8;
+    const managedAccess = this.managed?.listingAccess(user, accounts);
+    const latest: Array<{ file: FileRecord; added: number }> = [];
+    for (const file of files) {
+      if (file?.type !== 'file' || !file._id || !file.createdAt) continue;
+      const added = Date.parse(file.createdAt);
+      if (!Number.isFinite(added) || (latest.length === limit && added <= latest[limit - 1].added)) continue;
+      // Legacy role grants must not surface another owner's private metadata on the administrator dashboard.
+      if (!this.isManaged(file) && user.role === UserRole.ADMIN && file.uploadedByUserId !== user.id && file.visibility !== 'public') continue;
+      if (!await this.canRead(file, user, managedAccess)) continue;
+      latest.push({ file, added });
+      latest.sort((left, right) => right.added - left.added);
+      if (latest.length > limit) latest.pop();
+    }
+    const visible: Array<FileRecord & { accessCategory?: string }> = [];
+    for (const { file } of latest) {
+      if (this.isManaged(file)) await this.managed!.auditAdministratorRead(file, user, context);
+      visible.push(this.presented(file, user));
+    }
     return visible;
   }
 

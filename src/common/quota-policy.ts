@@ -77,7 +77,9 @@ export function collectUsage(files: FileRecord[], users: UserRecord[]) {
   const owners = new Set(users.filter(u => u.type === 'user').map(u => u._id));
   const perUser = new Map<string, bigint>(), groups = new Map<string, FileRecord[]>(), warnings: string[] = [];
   let knownBytes = 0n, unattributedBytes = 0n, complete = true, attributionComplete = true, excluded = 0, managedFiles = 0;
-  let committedBytes=0n,reservedBytes=0n,recycledBytes=0n;
+  const zero = { committedBytes: 0n, reservedBytes: 0n, recycledBytes: 0n, pendingUploads: 0 };
+  const totals = { committedBytes: 0n, reservedBytes: 0n, recycledBytes: 0n };
+  const perUserBreakdown = new Map<string, typeof zero>();
   for (const file of files) {
     if (!file || file.type !== 'file') continue;
     if (typeof file._id !== 'string' || !file._id.trim()) {
@@ -107,14 +109,19 @@ export function collectUsage(files: FileRecord[], users: UserRecord[]) {
       if(state==='aborted'||state==='purged'){managedFiles--;continue;}
     }
     const bytes = BigInt(first.sizeBytes); knownBytes += bytes;
-    if (state === 'recycled' || state === 'purging') recycledBytes += bytes;
-    else if (state && state !== 'committed') reservedBytes += bytes;
-    else committedBytes += bytes;
+    const category = state === 'recycled' || state === 'purging' ? 'recycledBytes'
+      : state && state !== 'committed' ? 'reservedBytes' : 'committedBytes';
+    totals[category] += bytes;
     if (typeof first.uploadedByUserId === 'string' && owners.has(first.uploadedByUserId)) {
-      perUser.set(first.uploadedByUserId, (perUser.get(first.uploadedByUserId) ?? 0n) + bytes);
+      const owner = first.uploadedByUserId;
+      perUser.set(owner, (perUser.get(owner) ?? 0n) + bytes);
+      const breakdown = perUserBreakdown.get(owner) ?? { ...zero };
+      breakdown[category] += bytes;
+      if (category === 'reservedBytes') breakdown.pendingUploads++;
+      perUserBreakdown.set(owner, breakdown);
     } else { unattributedBytes += bytes; attributionComplete = false; warnings.push(`Missing or unknown ownership for ${id}`); }
   }
-  return { knownBytes, committedBytes, reservedBytes, recycledBytes, perUser, unattributedBytes, complete, attributionComplete, excluded, managedFiles, warnings };
+  return { knownBytes, ...totals, perUser, perUserBreakdown, unattributedBytes, complete, attributionComplete, excluded, managedFiles, warnings };
 }
 
 export function limitStatus(limit: StorageLimit, bytes: bigint, complete: boolean): string {

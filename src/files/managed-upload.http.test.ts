@@ -102,6 +102,188 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
 
 
 
+  function dashboardMetric(body: string, section: string, key: string) {
+    const card = new RegExp('<section[^>]*id="' + section + '"[^>]*>([\\s\\S]*?)</section>').exec(body)?.[1];
+    assert.ok(card, 'Dashboard section missing: ' + section);
+    const metric = new RegExp('<dd data-metric="' + key + '"(?: data-bytes="(\\d+)")?>([^<]*)</dd>').exec(card);
+    assert.ok(metric, 'Missing metric: ' + key);
+    return { bytes: metric[1], text: metric[2] };
+  }
+
+  it('7M shows exact personal categories and only authorized recent files, regardless of URL parameters', async () => {
+    await confirm();
+    const member = await actor('member'), owner = await actor();
+    const own = await upload(member, Buffer.from('abc'), 'member-owned.txt');
+    const backup = await upload(member, Buffer.from('trash'), 'member-recycled.txt');
+    assert.equal((await member.client.request('/files/' + backup + '/recycle', { confirm: 'yes' }, 'POST', member.csrf)).status, 303);
+    const pendingUpload = await intent(member, 7, 'unpublished-member.txt');
+    assert.equal(pendingUpload.status, 201, pendingUpload.body);
+    const publicId = await collaborationUpload(owner, 'all-members');
+    const privateId = await upload(owner, Buffer.from('no'), 'owner-hidden.txt');
+    const selected = await upload(owner, Buffer.from('yes'), 'member-granted.txt');
+    assert.equal((await owner.client.request('/files/' + selected + '/sharing', { recipientIds: ['member'] }, 'POST', owner.csrf)).status, 303);
+    store.files.get(publicId).createdAt = '2026-04-02T00:00:00.000Z';
+    store.files.get(publicId).project = { version: 1, id: 'invsys' };
+    store.users.get('member').storageQuotaOverride = { mode: 'limited', bytes: '1000000001' };
+
+    const response = await member.client.request('/?role=admin&userId=owner');
+    assert.equal(response.status, 200, response.body);
+    assert.match(response.headers.get('cache-control') ?? '', /private.*no-store/);
+    assert.doesNotMatch(response.body, /administrator-overview|Active approved accounts|Pending registrations|owner-hidden\.txt|member-recycled\.txt|unpublished-member\.txt/);
+    assert.doesNotMatch(response.body, new RegExp(privateId));
+    assert.equal(dashboardMetric(response.body, 'personal-storage', 'limit').bytes, '1000000001');
+    assert.equal(dashboardMetric(response.body, 'personal-storage', 'used').bytes, '15');
+    assert.equal(dashboardMetric(response.body, 'personal-storage', 'committed').bytes, '3');
+    assert.equal(dashboardMetric(response.body, 'personal-storage', 'reserved').bytes, '7');
+    assert.equal(dashboardMetric(response.body, 'personal-storage', 'recycled').bytes, '5');
+    assert.equal(dashboardMetric(response.body, 'personal-storage', 'remaining').bytes, '999999986');
+    assert.match(response.body, /data-upload-count>1</);
+    assert.match(response.body, /reservations count against your quota/i);
+    const recent = response.body.split('id="recent-files"')[1]?.split('</section>')[0] ?? '';
+    for (const id of [own, publicId, selected]) assert.ok(recent.includes('/files/' + id));
+    assert.match(recent, /invSys/);
+    assert.match(recent, /Selected members/);
+    for (const path of ['/uploads/pending', '/uploads', '/files', '/projects/invsys', '/recycle-bin']) {
+      assert.ok(response.body.includes('href="' + path + '"'), path);
+      assert.equal((await member.client.request(path)).status, 200, path);
+    }
+    assert.equal((await member.client.request('/admin/settings')).status, 403);
+    store.users.get('owner').sessionVersion++;
+    const afterRevocation = await member.client.request('/');
+    assert.match(afterRevocation.body, new RegExp('/files/' + own));
+    assert.doesNotMatch(afterRevocation.body, new RegExp(selected + '|' + publicId));
+  });
+
+  it('7M lets administrators see aggregates and audits only the authorized managed file entries shown', async () => {
+    await confirm();
+    const owner = await actor(), admin = await actor('admin');
+    const open = await collaborationUpload(owner, 'all-members');
+    const privateId = await upload(owner, Buffer.from('secret'), 'owner-secret-name.txt');
+    const administrativeGrant = await upload(owner, Buffer.from('grant'), 'administrator-grant.txt');
+    assert.equal((await owner.client.request('/files/' + administrativeGrant + '/sharing', { recipientIds: ['admin'] }, 'POST', owner.csrf)).status, 303);
+    const pending = { ...store.users.get('owner'), _id: 'undecided', username: 'undecided', isActive: false, registration: { status: 'pending' } };
+    store.users.set(pending._id, pending);
+    store.files.set('legacy-roles', { _id: 'legacy-roles', type: 'file', title: 'Legacy other-owner private title',
+      uploadedByUserId: 'owner', sizeBytes: 29, visibility: 'private', allowedRoles: ['admin'], createdAt: '2026-10-01T00:00:00Z' });
+    const prev = store.audits.length;
+    const page = await admin.client.request('/');
+    assert.equal(page.status, 200, page.body);
+    assert.match(page.body, /id="administrator-overview"/);
+    assert.match(page.body, /data-active-count>3</);
+    assert.match(page.body, /data-registration-count>1</);
+    assert.equal(dashboardMetric(page.body, 'global-storage', 'used').bytes, '14');
+    assert.equal(dashboardMetric(page.body, 'global-storage', 'limit').bytes, '100000000000');
+    assert.equal(dashboardMetric(page.body, 'global-storage', 'remaining').bytes, '99999999986');
+    assert.equal(dashboardMetric(page.body, 'personal-storage', 'used').bytes, '0');
+    assert.doesNotMatch(page.body, /owner-secret-name|Legacy other-owner private title|Private description|passwordHash|undecided/);
+    assert.doesNotMatch(page.body, new RegExp(privateId));
+    const audit = store.audits.slice(prev).filter(event => event.event === 'file.administrator_access');
+    assert.deepEqual(audit.map(event => event.details.fileId).sort(), [open, administrativeGrant].sort());
+    assert.ok(audit.every(event => event.userId === 'admin'));
+    for (const path of ['/admin/settings', '/admin/settings/uploads', '/admin/users']) {
+      assert.ok(page.body.includes('href="' + path + '"'), path);
+      assert.equal((await admin.client.request(path)).status, 200, path);
+    }
+
+    store.failAudit = true;
+    const denied = await admin.client.request('/');
+    assert.equal(denied.status, 200);
+    assert.match(denied.body, /Recent files are temporarily unavailable/i);
+    assert.doesNotMatch(denied.body, /Collaboration fixture|administrator-grant\.txt|private-audit/);
+  });
+
+  it('7M presents unrestricted, unconfigured, zero and over-quota policies without a false percentage', async () => {
+    await confirm();
+    const owner = await actor();
+    await upload(owner, Buffer.from('abc'), 'charged.txt');
+    const account = store.users.get('owner');
+    for (const mode of ['unlimited', 'not-configured']) {
+      account.storageQuotaOverride = { mode };
+      const response = await owner.client.request('/');
+      const label = mode === 'unlimited' ? 'Unlimited' : 'Not configured';
+      assert.equal(dashboardMetric(response.body, 'personal-storage', 'limit').text, label);
+      assert.equal(dashboardMetric(response.body, 'personal-storage', 'remaining').text, label);
+      assert.doesNotMatch(response.body, /<progress/);
+    }
+    account.storageQuotaOverride = { mode: 'limited', bytes: '0' };
+    const blocked = await owner.client.request('/');
+    assert.equal(dashboardMetric(blocked.body, 'personal-storage', 'remaining').bytes, '0');
+    assert.match(blocked.body, /Over quota/);
+    assert.doesNotMatch(blocked.body, /<progress/);
+    account.storageQuotaOverride = { mode: 'limited', bytes: '2' };
+    const over = await owner.client.request('/');
+    assert.match(over.body, /150% used/);
+    assert.match(over.body, /<progress[^>]*value="100"[^>]*>/);
+    assert.equal(dashboardMetric(over.body, 'personal-storage', 'remaining').bytes, '0');
+  });
+
+  it('7M withholds incomplete totals and never falls back for an invalid quota policy', async () => {
+    await confirm();
+    const owner = await actor(), admin = await actor('admin');
+    const id = await upload(owner, Buffer.from('abc'), 'valid-committed.txt');
+    store.files.set('broken-private-ledger-id', { _id: 'broken-private-ledger-id', type: 'file', title: 'Hidden warning record',
+      storageScope: 'portal-managed', uploadedByUserId: 'owner', sizeBytes: -9 });
+    for (const a of [owner, admin]) {
+      const response = await a.client.request('/');
+      assert.equal(response.status, 200, response.body);
+      assert.equal(dashboardMetric(response.body, 'personal-storage', 'used').text, 'Unavailable');
+      assert.equal(dashboardMetric(response.body, 'personal-storage', 'remaining').bytes, undefined);
+      assert.match(response.body, /accounting is incomplete/i);
+      assert.doesNotMatch(response.body, /Hidden warning record|broken-private-ledger-id|<progress/);
+      if (a === admin) assert.equal(dashboardMetric(response.body, 'global-storage', 'used').text, 'Unavailable');
+    }
+
+    store.files.delete('broken-private-ledger-id');
+    store.users.get('owner').storageQuotaOverride = { mode: 'unlimited', bytes: 'unsupported' };
+    const invalidOverride = await owner.client.request('/');
+    assert.equal(dashboardMetric(invalidOverride.body, 'personal-storage', 'limit').text, 'Unavailable');
+    assert.equal(dashboardMetric(invalidOverride.body, 'personal-storage', 'remaining').text, 'Unavailable');
+    assert.equal(dashboardMetric(invalidOverride.body, 'personal-storage', 'used').bytes, '3');
+    assert.match(invalidOverride.body, new RegExp('/files/' + id));
+    store.settings.defaultUserQuota = { mode: 'unlimited', bytes: 'unsupported' };
+    const invalidPolicy = await admin.client.request('/');
+    assert.equal(dashboardMetric(invalidPolicy.body, 'global-storage', 'limit').text, 'Unavailable');
+    assert.equal(dashboardMetric(invalidPolicy.body, 'global-storage', 'used').bytes, '3');
+    assert.doesNotMatch(invalidPolicy.body, /<progress/);
+    store.failRead = true;
+    const unavailable = await owner.client.request('/');
+    assert.equal(unavailable.status, 503);
+    assert.doesNotMatch(unavailable.body, /private-db|Unlimited|valid-committed/);
+  });
+
+  it('7M builds a bounded recent list from one file snapshot and one account snapshot on a larger ledger', async t => {
+    await confirm();
+    const owner = await actor(), member = await actor('member');
+    const seed = await collaborationUpload(owner, 'all-members');
+    const model = store.files.get(seed);
+    model.createdAt = '2026-01-01T00:00:00Z';
+    for (let i = 0; i < 400; i++) {
+      const id = 'synthetic-account-' + i;
+      store.users.set(id, { ...store.users.get('member'), _id: id, username: id });
+    }
+    const count = 12_000;
+    const now = Date.parse('2026-08-01T00:00:00Z');
+    for (let i = 0; i < count; i++) {
+      const id = 'upload-' + createHash('sha256').update('dashboard-' + i).digest('hex');
+      store.files.set(id, { ...model, _id: id, storedFilename: randomUUID(), title: 'Synthetic record #' + i + '#',
+        createdAt: new Date(now + i * 1000).toISOString(), visibility: i % 2 === 0 ? 'all-members' : 'private' });
+    }
+    const files = mock.method(store, 'listFiles');
+    const users = mock.method(store, 'listUsers');
+    const singleUser = mock.method(store, 'findUserById');
+    const start = performance.now();
+    const page = await member.client.request('/');
+    const elapsed = performance.now() - start;
+    assert.equal(page.status, 200, page.body);
+    assert.equal(files.mock.callCount(), 1);
+    assert.equal(users.mock.callCount(), 1);
+    assert.equal(singleUser.mock.callCount(), 1, 'The guard is the only per-account lookup');
+    const recent = page.body.split('id="recent-files"')[1]?.split('</section>')[0] ?? '';
+    const shown = [...recent.matchAll(/Synthetic record #(\d+)#/g)].map(match => +match[1]);
+    assert.deepEqual(shown, [11998, 11996, 11994, 11992, 11990, 11988, 11986, 11984]);
+    t.diagnostic('12,001 records and 403 accounts: ' + elapsed.toFixed(1) + ' ms HTTP response, ' + Buffer.byteLength(page.body) + ' bytes HTML');
+  });
+
   it('7L-R1 only confirms reservation absence for the authenticated queue owner', async () => {
     const owner = await actor(), other = await actor('member');
     const key = randomUUID();

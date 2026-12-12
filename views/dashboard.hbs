@@ -1,19 +1,75 @@
-<section class="page-header">
-  <h1>Welcome, {{user.username}}</h1>
-  <p>Available files for your role: {{user.role}}</p>
-</section>
-<div class="grid two-col">
-  <div class="card">
-    <h2>Recent access</h2>
-    <p>Use the Files page to view authorized documents and download approved content.</p>
-  </div>
-  <div class="card">
-    <h2>Quick links</h2>
-    <ul class="plain-list">
-      <li><a href="/files">Browse files</a></li>
-      {{#if (eq user.role 'admin')}}
-        <li><a href="/admin/users">Manage users</a></li>
+<div class="dashboard">
+  <header class="dashboard-header">
+    <h1>Welcome, {{user.username}}</h1>
+  </header>
+
+  <div class="dashboard-grid">
+    {{> dashboard-storage storage=personal sectionId="personal-storage" heading="Personal storage"}}
+
+    <section class="card dashboard-card" aria-labelledby="dashboard-uploads-heading">
+      <h2 id="dashboard-uploads-heading">Uploads</h2>
+      <p class="dashboard-upload-count"><strong data-upload-count>{{uploads.count}}</strong> unfinished uploads</p>
+      {{#if uploads.hasReservations}}
+      <p>Unfinished reservations count against your quota.</p>
       {{/if}}
-    </ul>
+      <div class="dashboard-links">
+        <a href="/uploads/pending">Pending uploads</a>
+        <a href="/uploads">Upload queue</a>
+      </div>
+    </section>
   </div>
+
+  <section id="recent-files" class="card dashboard-card" aria-labelledby="dashboard-recent-heading">
+    <div class="dashboard-section-header">
+      <h2 id="dashboard-recent-heading">Recent files</h2>
+      <div class="dashboard-links">
+        <a href="/files">Files</a>
+        <a href="/projects/invsys">invSys</a>
+        <a href="/recycle-bin">Recycle Bin</a>
+      </div>
+    </div>
+    {{#if recentUnavailable}}
+    <p class="dashboard-warning">Recent files are temporarily unavailable.</p>
+    {{else}}
+    <ul class="dashboard-file-list">
+      {{#each recent}}
+      <li>
+        <a href="{{href}}">{{title}}</a>
+        <span>{{size}}</span>
+        {{#if project}}<span class="dashboard-project">{{project}}</span>{{/if}}
+        <span>{{visibility}}</span>
+        <time datetime="{{added}}">{{added}}</time>
+      </li>
+      {{else}}
+      <li>No recent files are available to your account.</li>
+      {{/each}}
+    </ul>
+    {{/if}}
+  </section>
+
+  {{#if administrator}}
+  <section id="administrator-overview" aria-labelledby="dashboard-admin-heading">
+    <div class="dashboard-section-header">
+      <h2 id="dashboard-admin-heading">Administrator overview</h2>
+      <div class="dashboard-links">
+        <a href="/admin/settings">Capacity and quotas</a>
+        <a href="/admin/settings/uploads">Upload policy</a>
+        <a href="/admin/users">Users</a>
+      </div>
+    </div>
+    {{#each administrator.warnings}}
+    <p class="dashboard-warning">{{this}}</p>
+    {{/each}}
+    <div class="dashboard-grid">
+      {{> dashboard-storage storage=administrator.storage sectionId="global-storage" heading="Global storage" admin=true}}
+      <section class="card dashboard-card" aria-labelledby="dashboard-accounts-heading">
+        <h3 id="dashboard-accounts-heading">Accounts</h3>
+        <dl class="dashboard-metrics">
+          <div><dt>Active approved accounts</dt><dd data-active-count>{{administrator.active}}</dd></div>
+          <div><dt>Pending registrations</dt><dd data-registration-count>{{administrator.pending}}</dd></div>
+        </dl>
+      </section>
+    </div>
+  </section>
+  {{/if}}
 </div>

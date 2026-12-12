@@ -4,6 +4,7 @@ import { requestRateLimitKey } from './common/request-limits';
 import { APP_GUARD } from '@nestjs/core';
 import { AppConfigModule } from './config/configuration.module';
 import { AppController } from './app.controller';
+import { DashboardService } from './dashboard.service';
 import { AuditService } from './audit/audit.service';
 import { AuthController } from './auth/auth.controller';
 import { AuthService } from './auth/auth.service';
@@ -24,6 +25,7 @@ import { UploadsController } from './files/uploads.controller';
   controllers: [AppController, AuthController, FilesController, HealthController, UsersController, LifecycleController, QuotaController, UploadsController],
   providers: [
     CouchDbService,
+    DashboardService,
     FilesService,
     ManagedStorage,
     UsersService,

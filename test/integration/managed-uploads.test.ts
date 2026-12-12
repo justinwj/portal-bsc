@@ -84,6 +84,13 @@ describe('persistent managed uploads using real CouchDB and Redis',{concurrency:
     const journal = await doc('portal_files', id);
     const path = join(root, 'staging', journal.storedFilename);
     assert.equal((await stat(path)).size, prefix.length);
+    const metric = (page: string, key: string) => {
+      const personal = page.split('id=\"personal-storage\"')[1]?.split('</section>')[0] ?? '';
+      return new RegExp('<dd data-metric=\"' + key + '\" data-bytes=\"(\\d+)\"').exec(personal)?.[1];
+    };
+    const priorDashboard = await first.client.request('/');
+    assert.equal(metric(priorDashboard.body, 'reserved'), String(size));
+    assert.match(priorDashboard.body, /data-upload-count>1</);
     await app.close();
     await start();
     const recovered = await actor(), other = await actor(name + '-member');
@@ -106,6 +113,19 @@ describe('persistent managed uploads using real CouchDB and Redis',{concurrency:
     ids.add(reopened.id);
     assert.equal((await recovered.client.request('/uploads/' + reopened.id + '/cancel',
       { confirm: 'yes', _csrf: recovered.csrf })).status, 200);
+    const beforeComplete = await recovered.client.request('/');
+    assert.equal(metric(beforeComplete.body, 'reserved'), '0');
+    assert.match(beforeComplete.body, /data-upload-count>0</);
+    const completed = await upload(recovered, Buffer.from('abc'), '7m-completed.txt');
+    const afterComplete = await recovered.client.request('/');
+    assert.equal(metric(afterComplete.body, 'committed'), String(currentUser + 3n));
+    assert.equal(metric(afterComplete.body, 'reserved'), '0');
+    assert.match(afterComplete.body, new RegExp('/files/' + completed));
+    assert.equal((await recovered.client.request('/files/' + completed + '/recycle',
+      { confirm: 'yes', _csrf: recovered.csrf })).status, 303);
+    const recycled = await recovered.client.request('/');
+    assert.equal(metric(recycled.body, 'recycled'), '3');
+    assert.doesNotMatch(recycled.body, new RegExp('/files/' + completed));
   });
 
   it('7L queues genuine ZIP64 files just in time with exact global and per-user quotas', async () => {
