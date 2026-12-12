@@ -25,6 +25,8 @@ export interface UserRecord {
   updatedAt: string;
 }
 
+import type { FileProject } from './projects';
+
 export interface FileRecord {
   _id?: string;
   type: 'file';
@@ -44,6 +46,7 @@ export interface FileRecord {
   storageScope?: 'portal-managed' | 'external-nas';
   schemaVersion?: number;
   accessModel?: string;
+  project?: FileProject;
   sharedWithUserIds?: string[];
   createdAt: string;
   updatedAt: string;

@@ -17,7 +17,8 @@ function selectedUpload() {
   if (!file) throw new Error('Choose a file.');
   const headers = { 'x-csrf-token': form.elements._csrf.value };
   const metadata = { originalFilename: file.name, title: form.elements.title.value,
-    description: form.elements.description.value, sizeBytes: String(file.size), visibility: form.elements.visibility.value };
+    description: form.elements.description.value, sizeBytes: String(file.size), visibility: form.elements.visibility.value,
+    ...(form.elements.projectId?.value ? { projectId: form.elements.projectId.value } : {}) };
   return { file, headers, metadata };
 }
 

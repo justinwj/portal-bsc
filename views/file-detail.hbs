@@ -4,6 +4,7 @@
   <dl class="metadata-list">
     <div><dt>Category</dt><dd>{{file.category}}</dd></div>
     <div><dt>Mime type</dt><dd>{{file.mimeType}}</dd></div>
+    {{#if projectLabel}}<div><dt>Project</dt><dd>{{projectLabel}}</dd></div>{{/if}}
     <div><dt>Size</dt><dd>{{file.sizeBytes}} bytes</dd></div>
     <div><dt>SHA-256</dt><dd>{{file.sha256}}</dd></div>
   </dl>
@@ -11,6 +12,16 @@
   {{#if (eq file.schemaVersion 2)}}
     <p>Access: {{file.accessCategory}}</p>
     <p>Untrusted uploaded content. Scheduled Synology scanning does not guarantee scanning before download. Portal does not certify this file as clean.</p>
-    {{#if (eq file.uploadedByUserId user.id)}}<p><a href="/files/{{file._id}}/sharing">Manage sharing</a></p>{{/if}}
+    {{#if (eq file.uploadedByUserId user.id)}}
+      <p><a href="/files/{{file._id}}/sharing">Manage sharing</a></p>
+      <form method="POST" action="/files/{{file._id}}/project">
+        <input type="hidden" name="_csrf" value="{{csrfToken}}" />
+        <label>Project<select name="projectId">
+          <option value="none">General files</option>
+          <option value="invsys" {{#if projectLabel}}selected{{/if}}>invSys</option>
+        </select></label>
+        <button type="submit">Save project association</button>
+      </form>
+    {{/if}}
   {{/if}}
 </section>

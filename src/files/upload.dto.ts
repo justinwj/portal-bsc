@@ -1,5 +1,6 @@
 import { ArrayMaxSize, ArrayUnique, IsArray, IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength, MinLength, ValidateIf } from 'class-validator';
 import { Transform } from 'class-transformer';
+import { projectLabels, ProjectId } from '../common/projects';
 import { managedVisibilities, ManagedVisibility } from '../common/file-visibility';
 export class UploadIntentDto {
   @IsString()
@@ -24,7 +25,15 @@ export class UploadIntentDto {
   @ValidateIf((_object, value) => value !== undefined)
   @IsIn(['chunks-v1'])
   protocol?: 'chunks-v1';
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsIn(Object.keys(projectLabels))
+  projectId?: ProjectId;
 }
+export class FileProjectDto {
+  @IsIn(['none', ...Object.keys(projectLabels)])
+  projectId: ProjectId | 'none';
+}
+
 export class CompleteUploadDto {
   @IsString()
   @Matches(/^[a-f0-9]{64}$/)

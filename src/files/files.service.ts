@@ -6,6 +6,7 @@ import { CouchDbService, FileRecord } from '../common/couchdb.service';
 import { SessionUser, UserRole } from '../common/roles';
 import { ManagedStorage } from './managed-storage.service';
 import { createHash } from 'node:crypto';
+import { ProjectId } from '../common/projects';
 import { managedVisibility, visibilityLabel } from '../common/file-visibility';
 
 @Injectable()
@@ -21,10 +22,10 @@ export class FilesService {
     return file.visibility === 'public' || (Array.isArray(file.allowedRoles) && file.allowedRoles.includes(user.role));
   }
 
-  async listFilesForUser(user: SessionUser,context:{ip?:string;userAgent?:string}={}) {
+  async listFilesForUser(user: SessionUser,context:{ip?:string;userAgent?:string}={},project?:ProjectId) {
     const files = await this.couchDbService.listFiles();
     const visible:FileRecord[]=[];
-    for(const file of files)if(await this.canRead(file,user)){if(this.isManaged(file))await this.managed!.auditAdministratorRead(file,user,context);visible.push(this.presented(file,user));}
+    for(const file of files)if((!project || (this.isManaged(file) && file.project?.id === project)) && await this.canRead(file,user)){if(this.isManaged(file))await this.managed!.auditAdministratorRead(file,user,context);visible.push(this.presented(file,user));}
     return visible;
   }
 

@@ -93,6 +93,35 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
   }
 
 
+
+  it('7J invSys filters projects by visibility and permits only owner association', async () => {
+    await confirm();
+    const owner = await actor(), member = await actor('member');
+    const id = await upload(owner);
+    assert.equal((await navigation('/projects/invsys')).headers.get('location'), '/login');
+    const assign = (a: typeof owner, projectId: string) =>
+      a.client.request('/files/' + id + '/project', { projectId }, 'POST', a.csrf);
+    assert.equal((await assign(member, 'invsys')).status, 404);
+    assert.equal((await assign(owner, 'invsys')).status, 303);
+    assert.match((await owner.client.request('/projects/invsys')).body, /Private title/);
+    assert.doesNotMatch((await member.client.request('/projects/invsys')).body, /Private title/);
+    assert.match((await owner.client.request('/files/' + id)).body, /Project<\/dt><dd>invSys/);
+    assert.equal((await owner.client.request('/files/' + id + '/sharing', {
+      visibility: 'selected-members', recipientIds: ['member'],
+    }, 'POST', owner.csrf)).status, 303);
+    assert.match((await member.client.request('/projects/invsys')).body, /Private title/);
+    assert.equal((await assign(owner, 'none')).status, 303);
+    assert.doesNotMatch((await member.client.request('/projects/invsys')).body, /Private title/);
+    assert.equal((await member.client.request('/download/' + id)).body, 'abc');
+    const reservation = await owner.client.request('/uploads/intents', {
+      originalFilename: 'project.txt', title: 'Shared project upload', description: '', sizeBytes: '3',
+      idempotencyKey: randomUUID(), projectId: 'invsys',
+    }, 'POST', owner.csrf);
+    assert.equal(reservation.status, 201);
+    const uploadId = JSON.parse(reservation.body).id;
+    assert.equal((await owner.client.request('/uploads/' + uploadId + '/content', Buffer.from('abc'), 'PUT', owner.csrf)).status, 200);
+    assert.match((await member.client.request('/projects/invsys')).body, /Shared project upload/);
+  });
   it('7J applies an individual maximum in decimal GB and reads 200 GB as exact bytes', async () => {
     await confirm();
     store.settings.defaultUserQuota = { mode: 'limited', bytes: '250000000000' };

@@ -50,6 +50,23 @@ describe('persistent managed uploads using real CouchDB and Redis',{concurrency:
     if(directory)await rm(directory,{recursive:true,force:true});
   });
 
+
+  it('7J keeps an invSys project association after restart without widening legacy recipient access', async () => {
+    const a = await actor();
+    const id = await upload(a);
+    const original = await doc('portal_files', id);
+    assert.equal((await a.client.request('/files/' + id + '/project', {projectId:'invsys',_csrf:a.csrf})).status, 303);
+    const associated = await doc('portal_files', id);
+    assert.deepEqual(associated.project, { version: 1, id: 'invsys' });
+    assert.equal(associated.storedFilename, original.storedFilename);
+    assert.equal(associated.sha256, original.sha256);
+    await app.close(); await start();
+    const fresh = await actor(), reader = await actor(name + '-member');
+    assert.ok((await fresh.client.request('/projects/invsys')).body.includes('/files/' + id));
+    assert.ok(!(await reader.client.request('/projects/invsys')).body.includes('/files/' + id));
+    assert.equal((await reader.client.request('/download/' + id)).status, 404);
+    assert.deepEqual(await doc('portal_files', id), associated);
+  });
   it('7J retains a durable chunk prefix and removes only an unacknowledged tail across a real restart', async () => {
     const owner = await actor();
     const first = Buffer.alloc(32 * 1024 * 1024, 'a'), last = Buffer.from('end');

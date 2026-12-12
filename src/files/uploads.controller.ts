@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { AuthGuard, BrowserPage } from '../common/guards/auth.guard';
 import { AdminGuard } from '../common/guards/admin.guard';
 import { ManagedStorage } from './managed-storage.service';
-import { CompleteUploadDto, SharingDto, UploadIntentDto, UploadPolicyDto } from './upload.dto';
+import { CompleteUploadDto, FileProjectDto, SharingDto, UploadIntentDto, UploadPolicyDto } from './upload.dto';
 @Controller()
 @UseGuards(AuthGuard)
 export class UploadsController {
@@ -17,7 +17,7 @@ export class UploadsController {
       session?: any;
     },
     @Res()
-    res: Response) { return res.render('uploads', { title: 'Upload a file', user: req.session.user, extensions: this.storage.extensions, ownerId: req.session.user.id }); }
+    res: Response) { return res.render('uploads', { title: 'Upload a file', user: req.session.user, extensions: this.storage.extensions, ownerId: req.session.user.id, invSysUpload: req.query.project === 'invsys' }); }
   @Get('uploads/hash/:module')
   hashModule(@Param('module') module: string, @Res() res: Response) {
     if (!['sha2.js', '_md.js', '_u64.js', 'utils.js'].includes(module)) throw new NotFoundException();
@@ -60,6 +60,11 @@ export class UploadsController {
     req: Request & {
       session?: any;
     }) { return this.storage.status(id, req.session.user.id); }
+  @Post('files/:id/project')
+  async assignProject(@Param('id') id: string, @Body() dto: FileProjectDto, @Req() req: Request & { session?: any }, @Res() res: Response) {
+    await this.storage.assignProject(id, dto.projectId, req);
+    return res.redirect(303, '/files/' + encodeURIComponent(id));
+  }
   @BrowserPage()
   @Get('files/:id/sharing')
   async sharing(

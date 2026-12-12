@@ -12,6 +12,7 @@ import { UsersService } from '../users/users.service';
 import { SessionUser } from '../common/roles';
 import { UploadIntentDto, UploadPolicyDto } from './upload.dto';
 import { uploadExtension, uploadExtensions, validateUploadContent } from './upload-types';
+import { FileProject, isProjectId, ProjectId } from '../common/projects';
 import { managedVisibility, ManagedVisibility } from '../common/file-visibility';
 const POLICY = 'managed-upload-policy', STORAGE = 'managed-storage-registration';
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -42,6 +43,7 @@ export interface ManagedFile {
   shareOwnerVersion?: number;
   storedFilename: string;
   originalFilename: string;
+  project?: FileProject;
   title: string;
   description: string;
   visibility: ManagedVisibility;
@@ -127,6 +129,7 @@ export class ManagedStorage implements OnModuleDestroy {
       || (doc.accessModel === 'owner-acl-v2' && (!['all-members','selected-members','private'].includes(doc.visibility) || (doc.visibility !== 'selected-members' && doc.sharedWithUserIds.length !== 0)))
       || !Array.isArray(doc.upload.auditOutbox) || doc.upload.auditOutbox.length > 100)
       throw this.unavailable();
+    if (doc.project !== undefined && (!doc.project || doc.project.version !== 1 || !isProjectId(doc.project.id))) throw this.unavailable();
     const chunks = doc.upload.chunks;
     if (chunks !== undefined && (!chunks || chunks.version !== 1 || !Number.isSafeInteger(chunks.chunkBytes)
       || chunks.chunkBytes < 16 * MiB || chunks.chunkBytes > 64 * MiB || !Number.isSafeInteger(chunks.offset)
@@ -379,12 +382,12 @@ export class ManagedStorage implements OnModuleDestroy {
         const fields = [dto.originalFilename, dto.title, dto.description, dto.sizeBytes];
         const visibility = dto.visibility ?? 'all-members';
         const id = 'upload-' + createHash('sha256').update(user._id + '\0' + dto.idempotencyKey).digest('hex');
-        const fingerprint = createHash('sha256').update(JSON.stringify(dto.protocol ? [...fields, visibility, dto.protocol] : [...fields, visibility])).digest('hex');
+        const fingerprint = createHash('sha256').update(JSON.stringify([...fields, visibility, ...(dto.protocol ? [dto.protocol] : []), ...(dto.projectId ? [dto.projectId] : [])])).digest('hex');
         const existing = await this.document('portal_files', id);
         if (existing) {
           this.valid(existing);
           const legacyFingerprint = createHash('sha256').update(JSON.stringify(fields)).digest('hex');
-          const legacyRetry = !dto.protocol && existing.upload.fingerprint === legacyFingerprint && (dto.visibility === undefined || dto.visibility === 'private');
+          const legacyRetry = !dto.protocol && !dto.projectId && existing.upload.fingerprint === legacyFingerprint && (dto.visibility === undefined || dto.visibility === 'private');
           if (existing.upload.fingerprint !== fingerprint && !legacyRetry)
             throw new ConflictException('Retry key already belongs to a different upload');
           return this.uploadStatus(existing);
@@ -399,6 +402,7 @@ export class ManagedStorage implements OnModuleDestroy {
         const now = new Date().toISOString();
         const file: ManagedFile = {
           _id: id, type: 'file', schemaVersion: 2, storageScope: 'portal-managed', storageId: process.env.PORTAL_UPLOADS_STORAGE_ID!, accessModel: 'owner-acl-v2', uploadedByUserId: user._id, sharedWithUserIds: [], shareOwnerVersion: user.sessionVersion ?? 0, storedFilename: randomUUID(), originalFilename: dto.originalFilename, title: dto.title, description: dto.description, visibility, allowedRoles: [], category: 'managed', mimeType: 'application/octet-stream', sizeBytes: Number(dto.sizeBytes), sha256: '', scanResult: 'not-scanned', createdAt: now, updatedAt: now,
+          ...(dto.projectId ? { project: { version: 1, id: dto.projectId } } : {}),
           upload: { state: 'reserved', declaredBytes: dto.sizeBytes, reservedBytes: dto.sizeBytes, fingerprint, sessionVersion: user.sessionVersion ?? 0, sessionDigest: createHash('sha256').update(req.sessionID).digest('hex'), expiresAt: new Date(Date.now() + 600000).toISOString(), auditOutbox: [],
             ...(dto.protocol ? { chunks: { version: 1, chunkBytes: configuredChunkBytes(), offset: 0 } } : {}) }
         };
@@ -637,6 +641,26 @@ export class ManagedStorage implements OnModuleDestroy {
       this.workers.delete(key);
       done();
     }
+  }
+
+  async assignProject(id: string, projectId: ProjectId | 'none', req: UploadRequest) {
+    return this.users.coordinateStorage(async () => {
+      if (!this.root || this.blocked || this.stopping) throw this.unavailable();
+      await this.roots();
+      const actor = await this.account(req.session.user.id, req.session.user.sessionVersion ?? 0);
+      let file = await this.document('portal_files', id);
+      if (!file || file.schemaVersion !== 2 || file.uploadedByUserId !== actor._id) throw new NotFoundException('File not found');
+      this.valid(file);
+      if (file.upload.state !== 'committed') throw new NotFoundException('File not found');
+      file = await this.deliver(file);
+      const previous = file.project?.id ?? 'none';
+      if (previous === projectId) return;
+      if (projectId === 'none') delete file.project;
+      else file.project = { version: 1, id: projectId };
+      file.updatedAt = new Date().toISOString();
+      this.event(file, 'file.project_changed', actor, req, { previous, projectId });
+      await this.deliver(await this.save('portal_files', file));
+    });
   }
 
   private uploadStatus(file: ManagedFile) {

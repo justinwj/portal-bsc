@@ -10,6 +10,7 @@
   <label>File<input type="file" name="file" required /></label>
   <label>Title<input name="title" maxlength="200" required /></label>
   <label>Description<textarea name="description" maxlength="2000"></textarea></label>
+  <label>Project<select name="projectId"><option value="">General files</option><option value="invsys" {{#if invSysUpload}}selected{{/if}}>invSys</option></select></label>
   <label>Visibility<select name="visibility"><option value="all-members" selected>All members</option><option value="selected-members">Selected members</option><option value="private">Private</option></select></label>
   <p>Selected members starts with you only. After upload, use Manage sharing to choose approved recipients. Private is owner-only. Files are never accessible anonymously.</p>
   <label><input type="checkbox" name="resumable" /> Use resumable upload (automatic at 1 GB)</label>

@@ -1,5 +1,10 @@
 <section class="page-header">
-  <h1>Authorized files</h1>
+  {{#if project}}
+    <h1>{{title}}</h1>
+    <p><a href="/files">All files</a> ? <a href="/uploads?project={{project}}">Upload to {{title}}</a></p>
+  {{else}}
+    <h1>Authorized files</h1>
+  {{/if}}
 </section>
 <div class="card">
   <table>
