@@ -217,19 +217,31 @@ async function waitForLinks(page, count) {
 }
 
 async function assertAcknowledgementHighlight(page, expectedName, expectedText) {
-  const highlighted = await page.evaluate("Array.from(document.querySelectorAll('#queue-rows li')).flatMap(row => {" +
-    "const text = row.querySelector('[data-acknowledged]'); const style = getComputedStyle(text);" +
-    "if (style.textDecorationLine !== 'underline') return [];" +
-    "const range = document.createRange(); range.selectNodeContents(text);" +
-    'return [{ name: row.querySelector("[data-name]").textContent, text: text.textContent,' +
-    'status: row.querySelector("[data-state]").textContent, color: style.textDecorationColor,' +
-    'thickness: style.textDecorationThickness, fits: range.getBoundingClientRect().width <= text.clientWidth }]; })');
-  if (expectedName) {
-    assert.deepEqual(highlighted, [{
-      name: expectedName, text: expectedText, status: 'Processing', color: 'rgb(46, 230, 76)', thickness: '2px', fits: true,
-    }]);
-  } else {
-    assert.deepEqual(highlighted, []);
+  const rows = await page.evaluate('(' + (() => Array.from(document.querySelectorAll('#queue-rows li'), row => {
+    const text = row.querySelector('[data-acknowledged]');
+    const style = getComputedStyle(text);
+    return {
+      name: row.querySelector('[data-name]').textContent,
+      text: text.textContent,
+      status: row.querySelector('[data-state]').textContent,
+      size: parseFloat(style.fontSize),
+      normalSize: parseFloat(getComputedStyle(text.parentElement).fontSize),
+      underline: style.textDecorationLine,
+      color: style.textDecorationColor,
+      thickness: style.textDecorationThickness,
+    };
+  })).toString() + ')()');
+  assert.deepEqual(rows.filter(row => row.underline === 'underline').map(row => row.name),
+    expectedName ? [expectedName] : []);
+  for (const row of rows) {
+    const active = row.name === expectedName;
+    assert.equal(row.size, row.normalSize * (active ? 1.5 : 1), row.name + ' acknowledged-byte font size');
+    if (active) {
+      assert.equal(row.text, expectedText);
+      assert.equal(row.status, 'Processing');
+      assert.equal(row.color, 'rgb(46, 230, 76)');
+      assert.equal(row.thickness, '2px');
+    }
   }
 }
 
@@ -311,8 +323,28 @@ it('manual reload requires reselection and resumes from the acknowledged chunk',
     await pick(page, '#queue-files', files);
     await click(page, '#queue-start');
     await until(() => actions(files[0].name).includes(0), 'First chunk did not start');
-    await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 844, deviceScaleFactor: 1, mobile: false });
     await assertAcknowledgementHighlight(page, files[0].name, '0 of 16,777,221 bytes acknowledged');
+    const layout = await page.evaluate('(' + (() => {
+      const text = document.querySelector('[data-acknowledged]');
+      const original = text.textContent;
+      try {
+        // Test large counts without allocating a multi-gigabyte file.
+        text.textContent = '2,113,929,216 of 2,972,471,694 bytes acknowledged';
+        const range = document.createRange();
+        range.selectNodeContents(text);
+        const lines = [...range.getClientRects()];
+        return { width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
+          lines: lines.length, visible: lines.every(line => line.left >= 0 && line.right <= innerWidth),
+          overflowing: [...document.querySelectorAll('body *')].filter(element => element.getBoundingClientRect().right > innerWidth)
+            .map(element => element.id || element.tagName + '.' + element.className) };
+      } finally {
+        text.textContent = original;
+      }
+    }).toString() + ')()');
+    assert.equal(layout.width, 320);
+    assert.ok(layout.lines > 1 && layout.visible, 'Large counts must wrap within the viewport');
+    assert.ok(layout.scrollWidth <= layout.width, 'Queue page must not scroll horizontally at 320 px: ' + layout.overflowing.join(', '));
     await page.evaluate("document.getElementById('queue-pause').focus()");
     const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
     await page.send('Input.dispatchKeyEvent', { type: 'keyDown', text: '\r', ...enter });
@@ -373,6 +405,7 @@ it('active cancellation waits for the acknowledged chunk and leaves the next ite
     assert.equal(await page.evaluate("document.querySelector(" + JSON.stringify(cancel) + ").disabled"), false);
     await page.evaluate('window.confirm = () => true');
     await click(page, cancel);
+    await assertAcknowledgementHighlight(page);
     assert.deepEqual(actions(files[0].name), ['reserve', 0]);
     release();
     await until(() => page.evaluate("document.getElementById('queue-status').textContent.includes('storage released')"),
