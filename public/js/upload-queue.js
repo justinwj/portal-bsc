@@ -119,7 +119,7 @@ class UploadQueue {
 
   pause() {
     this.paused = true;
-    this.note('Pausing after current work?');
+    this.note('Pausing after the current operation.');
   }
 
   async exclusive(action) {
@@ -188,10 +188,10 @@ class UploadQueue {
     const file = this.files.get(item.key);
     if (!file) throw new Error('Reselect ' + item.metadata.originalFilename + ' to continue.');
     if (!this.verified.has(item.key)) {
-      this.note('Verifying the local file for ' + item.metadata.originalFilename + '?');
+      this.note('Verifying the local file for ' + item.metadata.originalFilename + '.');
       const digest = await this.fingerprint(file, () => this.paused, read => {
-        this.note('Verifying ' + item.metadata.originalFilename + ' ? ' + read.toLocaleString() + ' of '
-          + file.size.toLocaleString() + ' local bytes checked.');
+        this.note('Verifying ' + item.metadata.originalFilename + ' (' + read.toLocaleString() + ' of '
+          + file.size.toLocaleString() + ' local bytes checked).');
       });
       if (this.paused) return;
       if (!queueDigest.test(digest) || (item.digest && digest !== item.digest)) {
@@ -207,7 +207,7 @@ class UploadQueue {
   async transfer(item) {
     let status;
     if (item.reservationId) {
-      this.note('Checking the saved upload status?');
+      this.note('Checking the saved upload status.');
       status = await this.api.status(item.reservationId);
       this.record(item, status);
       if (item.phase === 'complete') return;
@@ -220,7 +220,7 @@ class UploadQueue {
       const firstAttempt = item.phase === 'queued';
       item.phase = 'pending';
       this.persist(); // Recoverable identity is durable before the request starts.
-      this.note('Reserving storage for ' + item.metadata.originalFilename + '?');
+      this.note('Reserving storage for ' + item.metadata.originalFilename + '.');
       try {
         status = await this.api.reserve({ ...fields, ...(projectId ? { projectId } : {}) }, item.key);
       } catch (error) {
@@ -235,7 +235,7 @@ class UploadQueue {
       if (item.phase === 'cancelled') throw new Error('The previous upload was cancelled. Resume to continue the queue.');
     }
     const id = item.reservationId;
-    this.note('Uploading ' + item.metadata.originalFilename + '?');
+    this.note('Uploading ' + item.metadata.originalFilename + '.');
     while (item.acknowledged < file.size && !this.paused) {
       const offset = item.acknowledged;
       const end = Math.min(offset + status.chunkBytes, file.size);
@@ -247,7 +247,7 @@ class UploadQueue {
       this.record(item, next);
     }
     if (this.paused) return;
-    this.note('Verifying and publishing ' + item.metadata.originalFilename + '?');
+    this.note('Verifying and publishing ' + item.metadata.originalFilename + '.');
     const complete = await this.api.complete(id, item.digest);
     if (complete?.state !== 'committed') throw new Error('Could not verify that the file was published.');
     this.record(item, complete);
@@ -259,7 +259,7 @@ class UploadQueue {
     return this.exclusive(async () => {
       this.active = item.key;
       this.issues.delete(item.key);
-      this.note('Checking the reservation before cancellation?');
+      this.note('Checking the reservation before cancellation.');
       const id = item.reservationId ?? await this.api.reservationId(item.key);
       const status = await this.api.status(id);
       if (status?.id !== id) throw new Error('Could not verify the reservation to cancel.');

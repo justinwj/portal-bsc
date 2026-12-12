@@ -120,7 +120,7 @@ function mountUploadQueue(element) {
     single.disabled = queue.busy;
     pause.disabled = !queue.busy || queue.paused;
     progress.value = size === 0n ? (finished ? 100 : 0) : Number(acknowledged * 10_000n / size) / 100;
-    summary.textContent = formatter.format(finished) + ' completed ? ' + formatter.format(acknowledged)
+    summary.textContent = formatter.format(finished) + ' completed. ' + formatter.format(acknowledged)
       + ' of ' + formatter.format(size) + ' bytes acknowledged';
     status.textContent = queue.message;
   }
