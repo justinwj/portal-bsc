@@ -327,7 +327,7 @@ describe('DS920 additive deployment with existing bind-backed infrastructure', {
     };
     const frontConfig=join(directory,'serve-front.conf');
     await writeFile(frontConfig,`events {worker_connections 128;} http {upstream backend {server nginx:80;keepalive 8;} server {listen 443 ssl;server_name ${serveHost};ssl_certificate /tls/serve.crt;ssl_certificate_key /tls/serve.key;add_header X-Test-Observed-Client $remote_addr always;
-      ${location('/')}${location('/__fixture/http',{'X-Forwarded-Proto':'http'})}${location('/__fixture/missing',{'X-Forwarded-For':''})}
+      ${location('/')}${location('/__fixture/rate-a',{'X-Forwarded-For':'fd7a:115c:a1e0::1'})}${location('/__fixture/rate-b',{'X-Forwarded-For':'fd7a:115c:a1e0::2'})}${location('/__fixture/http',{'X-Forwarded-Proto':'http'})}${location('/__fixture/missing',{'X-Forwarded-For':''})}
       ${location('/__fixture/invalid',{'X-Forwarded-For':'invalid'})}${location('/__fixture/multi',{'X-Forwarded-For':'192.0.2.1, 192.0.2.2'})}
       ${location('/__fixture/funnel',{'Tailscale-Funnel-Request':'?1'})}${location('/__fixture/host',{'X-Forwarded-Host':'wrong.example.test'})} }}`);
     const frontCompose=join(directory,'serve.ci.yml');
@@ -356,6 +356,20 @@ describe('DS920 additive deployment with existing bind-backed infrastructure', {
     const events=(await client.use('portal_audit').list({include_docs:true})).rows.map((r:any)=>r.doc);
     assert.ok(events.some((d:any)=>d.event==='login.success'&&d.userId==='existing-admin'&&d.ip===observed));
     assert.notEqual(observed,'198.51.100.99');assert.ok(audit);
+  });
+  it('separates device buckets through the approved proxy chain and ignores caller-supplied addresses', async () => {
+    const first = await served('/__fixture/rate-a');
+    assert.equal(first.status, 200);
+    assert.equal(first.headers['ratelimit-policy'], '1000;w=900');
+    assert.equal(first.headers['ratelimit-remaining'], '999');
+    const spoofed = await served('/__fixture/rate-a', {
+      headers: { 'X-Forwarded-For': '100.64.55.3', 'Forwarded': 'for=100.64.55.4', 'X-Real-IP': '100.64.55.5' },
+    });
+    assert.equal(spoofed.status, 200);
+    assert.equal(spoofed.headers['ratelimit-remaining'], '998');
+    const otherDevice = await served('/__fixture/rate-b');
+    assert.equal(otherDevice.status, 200);
+    assert.equal(otherDevice.headers['ratelimit-remaining'], '999');
   });
   it('rejects direct backend spoofing, malformed trusted headers, wrong canonical hosts and Funnel-marked traffic',async()=>{
     const port=Number((await compose(['port','nginx','80'])).stdout.trim().split(':').pop());

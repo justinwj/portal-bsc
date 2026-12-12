@@ -4,12 +4,13 @@ import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import * as session from 'express-session';
 import * as helmet from 'helmet';
-import * as rateLimit from 'express-rate-limit';
+import { lookup } from 'node:dns/promises';
 import { join } from 'path';
 import { createClient } from 'redis';
 import { AppModule } from './app.module';
 import { attachCsrfToken, csrfMiddleware } from './common/csrf';
 import { CouchDbService } from './common/couchdb.service';
+import { installRequestLimits } from './common/request-limits';
 import { configureViews } from './common/views';
 import { FilesService } from './files/files.service';
 
@@ -31,24 +32,14 @@ async function bootstrap() {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(helmet.default());
-  const chunkWrite = (req: import('express').Request) => req.method === 'PUT'
-    && /^\/uploads\/upload-[a-f0-9]{64}\/chunks\/(0|[1-9]\d{0,15})$/.test(req.path);
-  app.use(rateLimit.default({
-    windowMs: 60 * 1000,
-    limit: 120,
-    skip: req => !chunkWrite(req),
-    standardHeaders: true,
-    legacyHeaders: false,
-  }));
-  app.use(
-    rateLimit.default({
-      skip: chunkWrite,
-      windowMs: 15 * 60 * 1000,
-      max: 100,
-      standardHeaders: true,
-      legacyHeaders: false,
-    }),
-  );
+  // The production project already gives its sole trusted reverse proxy the nginx service name.
+  const proxyAddresses = isProduction
+    ? await lookup('nginx', { all: true }).then(records => records.map(record => record.address), () => {
+      console.warn('Portal rate limit: nginx could not be resolved. Using socket peer addresses.');
+      return [];
+    })
+    : [];
+  installRequestLimits(app.getHttpAdapter().getInstance(), proxyAddresses);
 
   const redisConnectTimeout = 5000;
   const redisClient = createClient({ url: redisUrl, socket: { connectTimeout: redisConnectTimeout } });
