@@ -61,6 +61,9 @@ jobs:
       - run: npm run typecheck
       - name: Unit and HTTP tests (must execute tests)
         run: npm test
+      - name: Real Chrome upload queue and recovery
+        if: ${{ !cancelled() && steps.install.conclusion == 'success' }}
+        run: node --test --test-reporter=tap test/browser/upload-queue.test.cjs
       - run: npm run build
         id: build
         if: ${{ !cancelled() && steps.install.conclusion == 'success' }}
