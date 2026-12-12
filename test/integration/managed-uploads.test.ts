@@ -53,6 +53,80 @@ describe('persistent managed uploads using real CouchDB and Redis',{concurrency:
 
 
 
+
+  it('7L queues genuine ZIP64 files just in time with exact global and per-user quotas', async () => {
+    const { runInNewContext } = await import('node:vm');
+    const { writeGeneratedZip } = await import('../fixtures/generated-zip');
+    const Queue = runInNewContext((await readFile('public/js/upload-queue.js', 'utf8')) + '\nUploadQueue');
+    const path = join(directory, 'queue-fixture.zip');
+    await writeGeneratedZip(path, 2);
+    const bytes = await readFile(path), size = BigInt(bytes.length);
+    const zip = () => Object.assign(new Blob([new Uint8Array(bytes)]), { name: 'same-project.zip', lastModified: 123 });
+    const digest = (value: Buffer) => createHash('sha256').update(value).digest('hex');
+    const a = await actor();
+    const records = async () => (await db.use('portal_files').list({ include_docs: true })).rows.map((row: any) => row.doc);
+    const before = (await records()).filter((file: any) => file.storageId === storageId && !['aborted', 'purged'].includes(file.upload.state));
+    const globalBytes = before.reduce((sum: bigint, file: any) => sum + BigInt(file.sizeBytes), 0n);
+    const ownerBytes = before.filter((file: any) => file.uploadedByUserId === owner._id)
+      .reduce((sum: bigint, file: any) => sum + BigInt(file.sizeBytes), 0n);
+    const limits = (global: bigint, personal: bigint) => replacePolicy({ ...baselinePolicy,
+      defaultUserQuota: { mode: 'limited', bytes: personal.toString() },
+      globalStorageQuota: { mode: 'limited', bytes: global.toString() },
+    });
+    let saved = '', created = 0;
+    const request = async (method: string, path: string, data?: Blob | object, chunkDigest?: string) => {
+      const reply = await fetch(app.url + path, { method, headers: { cookie: a.client.cookie, 'x-forwarded-proto': 'https',
+        'x-csrf-token': a.csrf, ...(data ? { 'content-type': data instanceof Blob ? 'application/octet-stream' : 'application/json' } : {}),
+        ...(chunkDigest ? { 'x-chunk-sha256': chunkDigest } : {}) },
+        ...(data ? { body: data instanceof Blob ? data : JSON.stringify(data) } : {}),
+      });
+      const body = await reply.json() as any;
+      if (!reply.ok) throw Object.assign(new Error(body.message), { rejectedReservationStatus: body.statusCode });
+      return body;
+    };
+    const queue = new Queue({ id: randomUUID, fingerprint: async (file: Blob) => digest(Buffer.from(await file.arrayBuffer())),
+      read: () => saved, write: (value: string) => { saved = value; },
+      api: {
+        async reserve(metadata: object, key: string) {
+          const result = await request('POST', '/uploads/intents', { ...metadata, idempotencyKey: key, protocol: 'chunks-v1' });
+          ids.add(result.id);
+          created++;
+          return result;
+        },
+        status: (id: string) => request('GET', '/uploads/' + id),
+        chunk: async (id: string, offset: number, body: Blob) =>
+          request('PUT', '/uploads/' + id + '/chunks/' + offset, body, digest(Buffer.from(await body.arrayBuffer()))),
+        complete: (id: string, sha256: string) => request('POST', '/uploads/' + id + '/complete', { sha256 }),
+      },
+    });
+    queue.add([zip(), zip()]);
+    queue.edit(queue.items[0].key, { title: 'Private survey', visibility: 'private', projectId: 'invsys' });
+    queue.edit(queue.items[1].key, { title: 'Shared survey', visibility: 'all-members' });
+    assert.equal(created, 0);
+    await limits(globalBytes + size, ownerBytes + 2n * size);
+    await queue.start();
+    assert.equal(created, 1);
+    assert.equal(queue.items[0].phase, 'complete');
+    assert.equal(queue.items[1].phase, 'queued');
+    assert.match(queue.message, /quota/i);
+    await limits(globalBytes + 2n * size, ownerBytes + size);
+    await queue.start();
+    assert.equal(created, 1);
+    assert.match(queue.message, /quota/i);
+    await limits(globalBytes + 2n * size, ownerBytes + 2n * size);
+    await queue.start();
+    assert.equal(created, 2);
+    assert.equal(queue.items[1].phase, 'complete');
+    const [first, second] = await Promise.all(queue.items.map((item: any) => doc('portal_files', item.reservationId)));
+    assert.notEqual(first._id, second._id);
+    assert.equal(first.project.id, 'invsys');
+    assert.equal(first.visibility, 'private');
+    assert.equal(second.visibility, 'all-members');
+    assert.equal(first.upload.reservedBytes, String(size));
+    assert.equal(second.upload.reservedBytes, String(size));
+    assert.equal(first.sha256, digest(bytes));
+    assert.equal(second.sha256, digest(bytes));
+  });
   it('7K stores a large directory as one file across both upload protocols and rejects a corrupt resumable archive', async () => {
     const { writeGeneratedZip } = await import('../fixtures/generated-zip');
     const path = join(directory, 'zip-scale-fixture.zip');

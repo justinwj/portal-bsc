@@ -51,3 +51,192 @@ it('browser prevents overlapping submissions while an intent is outstanding', as
 it('upload form does not fall back to a GET exposing filenames or metadata in the URL', () => {
   const html = readFileSync('views/uploads.hbs', 'utf8'); assert.match(html, /<form[^>]*method="POST"/i);
 });
+
+const { existsSync } = require('node:fs');
+const { createHash, randomUUID } = require('node:crypto');
+const queueScript = 'public/js/upload-queue.js';
+const sizedFile = (content, name = 'project.zip') => Object.assign(new Blob([content]), { name, lastModified: 123 });
+const sha = async file => createHash('sha256').update(Buffer.from(await file.arrayBuffer())).digest('hex');
+
+function queueFixture(prior) {
+  assert.ok(existsSync(queueScript), 'The upload page needs a durable queue controller');
+  const Queue = vm.runInNewContext(readFileSync(queueScript, 'utf8') + '\nUploadQueue');
+  const shared = prior || { saved: '', remote: new Map(), events: [], fail: {} };
+  const { remote, events, fail } = shared;
+  const view = row => ({ id: row.id, state: row.state, protocol: 'chunks-v1', offset: row.offset, chunkBytes: 16 * 1024 * 1024 });
+  const idFor = key => 'upload-' + createHash('sha256').update(key).digest('hex');
+  const queue = new Queue({
+    id: randomUUID, fingerprint: sha,
+    read: () => shared.saved, write: saved => { shared.saved = saved; },
+    api: {
+      reservationId: idFor,
+      async reserve(data, key) {
+        const id = idFor(key);
+        events.push(['reserve', id, data]);
+        if (!remote.has(id)) remote.set(id, { id, state: 'reserved', offset: 0, data, bytes: [] });
+        if (fail.reserve) { fail.reserve = false; throw Error('lost reserve acknowledgement'); }
+        return view(remote.get(id));
+      },
+      async status(id) { events.push(['status', id]); return view(remote.get(id)); },
+      async chunk(id, offset, blob) {
+        const row = remote.get(id);
+        events.push(['chunk', id, offset, blob.size]);
+        if (fail.chunk) { fail.chunk = false; throw Error('Too many requests. Wait before retrying.'); }
+        assert.equal(row.offset, offset);
+        row.bytes.push(blob);
+        row.offset += blob.size;
+        row.state = 'receiving';
+        fail.onChunk?.();
+        if (fail.chunkAck) { fail.chunkAck = false; throw Error('browser disconnected before chunk acknowledgement'); }
+        return view(row);
+      },
+      async complete(id, digest) {
+        const row = remote.get(id);
+        events.push(['complete', id]);
+        if (fail.validation) throw Error('Archive validation failed');
+        assert.equal(await sha(new Blob(row.bytes)), digest);
+        row.state = 'committed';
+        if (fail.complete) { fail.complete = false; throw Error('lost completion acknowledgement'); }
+        return view(row);
+      },
+      async cancel(id) {
+        events.push(['cancel', id]);
+        remote.get(id).state = 'aborted';
+        if (fail.cancel) { fail.cancel = false; throw Error('lost cancellation acknowledgement'); }
+        return { id, state: 'aborted' };
+      },
+    },
+  });
+  return { queue, shared, events, fail };
+}
+
+for (const count of [2, 10, 100]) it('queues ' + count + ' files with separate identities and no early reservations', () => {
+  const { queue, events, shared } = queueFixture();
+  const sameFile = sizedFile('same metadata and content');
+  queue.add(Array(count).fill(sameFile));
+  assert.equal(queue.items.length, count);
+  assert.equal(new Set(queue.items.map(item => item.key)).size, count);
+  assert.equal(events.length, 0);
+  assert.equal(JSON.parse(shared.saved).length, count);
+});
+
+it('starts once, processes only one reservation at a time, and preserves per-file access and metadata', async () => {
+  const { queue, events, shared } = queueFixture();
+  queue.add([sizedFile('first'), sizedFile('other')]);
+  queue.edit(queue.items[0].key, { title: 'First', description: 'Survey', projectId: 'invsys', visibility: 'private' });
+  queue.edit(queue.items[1].key, { title: 'Second', description: 'Models', projectId: '', visibility: 'selected-members' });
+  await Promise.all([queue.start(), queue.start()]);
+  assert.deepEqual(events.map(event => event[0]), ['reserve', 'chunk', 'complete', 'reserve', 'chunk', 'complete']);
+  assert.equal(new Set(events.filter(event => event[0] === 'reserve').map(event => event[1])).size, 2);
+  assert.deepEqual(events.filter(event => event[0] === 'reserve').map(([, , row]) => [row.title, row.description, row.projectId, row.visibility]),
+    [['First', 'Survey', 'invsys', 'private'], ['Second', 'Models', undefined, 'selected-members']]);
+  assert.ok(queue.items.every(item => item.phase === 'complete'));
+  assert.equal(JSON.parse(shared.saved).some(item => Object.hasOwn(item, 'file')), false);
+});
+
+it('pauses between acknowledged chunks, requires a matching digest after reload, and resumes without retransmission', async () => {
+  const initial = queueFixture();
+  const original = sizedFile(Buffer.alloc(16 * 1024 * 1024 + 1, 42));
+  initial.queue.add([original, sizedFile('next')]);
+  initial.fail.onChunk = () => initial.queue.pause();
+  await initial.queue.start();
+  assert.deepEqual(initial.events.map(event => event[0]), ['reserve', 'chunk']);
+  delete initial.fail.onChunk;
+  const { queue, events } = queueFixture(initial.shared);
+  const first = queue.items[0].key;
+  queue.attach(first, sizedFile(Buffer.alloc(original.size, 99)));
+  await queue.start();
+  assert.match(queue.message, /SHA-256|same file/i);
+  assert.equal(events.filter(event => event[0] === 'chunk').length, 1);
+  queue.attach(first, original);
+  queue.attach(queue.items[1].key, sizedFile('next'));
+  await queue.start();
+  assert.deepEqual(events.filter(event => event[0] === 'chunk' && event[1] === queue.items[0].reservationId).map(event => event[2]),
+    [0, 16 * 1024 * 1024]);
+  assert.ok(queue.items.every(item => item.phase === 'complete'));
+});
+
+it('reuses a lost reserve identity and reconciles lost completion before reserving the next file', async () => {
+  const { queue, events, fail } = queueFixture();
+  queue.add([sizedFile('a'), sizedFile('b')]);
+  fail.reserve = true;
+  await queue.start();
+  assert.deepEqual(events.map(event => event[0]), ['reserve']);
+  fail.complete = true;
+  await queue.start();
+  assert.equal(events[0][1], events[1][1]);
+  assert.deepEqual(events.map(event => event[0]), ['reserve', 'reserve', 'chunk', 'complete']);
+  await queue.start();
+  assert.deepEqual(events.map(event => event[0]), ['reserve', 'reserve', 'chunk', 'complete', 'status', 'reserve', 'chunk', 'complete']);
+  assert.ok(queue.items.every(item => item.phase === 'complete'));
+});
+
+it('keeps failed items pending and reconciles a lost cancellation acknowledgement', async () => {
+  const { queue, events, fail } = queueFixture();
+  queue.add([sizedFile('a'), sizedFile('b'), sizedFile('remove this')]);
+  queue.remove(queue.items[2].key);
+  fail.chunk = true;
+  await queue.start();
+  assert.match(queue.message, /Too many requests/i);
+  assert.equal(events.filter(event => event[0] === 'reserve').length, 1);
+  fail.validation = true;
+  await queue.start();
+  assert.match(queue.message, /Archive validation failed/);
+  assert.equal(queue.items[0].phase, 'pending');
+  fail.cancel = true;
+  await queue.cancel(queue.items[0].key);
+  assert.equal(queue.items[0].phase, 'pending');
+  await queue.cancel(queue.items[0].key);
+  assert.equal(queue.items[0].phase, 'cancelled');
+  assert.equal(queue.items[1].phase, 'queued');
+  fail.validation = false;
+  await queue.start();
+  assert.equal(queue.items[1].phase, 'complete');
+});
+
+it('provides a multiple-file picker, a visible add control, and per-item access settings', () => {
+  const html = readFileSync('views/uploads.hbs', 'utf8');
+  assert.match(html, /type="file"[^>]*multiple/);
+  assert.match(html, /aria-label="Add files"[^>]*>\+<\/button>/);
+  assert.match(html, /<template[^>]*id="upload-queue-row"/);
+  assert.match(html, /data-field="visibility"/);
+});
+
+it('reconciles an accepted chunk after disconnect and stops on session revocation', async () => {
+  const { queue, events, fail } = queueFixture();
+  queue.add([sizedFile('first'), sizedFile('second')]);
+  fail.chunkAck = true;
+  await queue.start();
+  assert.equal(queue.items[0].acknowledged, 0);
+  assert.equal(queue.items[1].phase, 'queued');
+  const realStatus = queue.api.status;
+  queue.api.status = async () => { throw Error('The current login is no longer authorized'); };
+  await queue.start();
+  assert.match(queue.message, /no longer authorized/);
+  assert.equal(events.filter(event => event[0] === 'reserve').length, 1);
+  queue.api.status = realStatus;
+  await queue.start();
+  assert.equal(events.filter(event => event[0] === 'chunk' && event[1] === queue.items[0].reservationId).length, 1);
+  assert.ok(queue.items.every(item => item.phase === 'complete'));
+});
+
+it('uses the retained key to cancel when the intent receipt was lost', async () => {
+  const { queue, events, fail } = queueFixture();
+  queue.add([sizedFile('first')]);
+  fail.reserve = true;
+  await queue.start();
+  assert.equal(queue.items[0].reservationId, undefined);
+  await queue.cancel(queue.items[0].key);
+  assert.deepEqual(events.map(event => event[0]), ['reserve', 'status', 'cancel']);
+  assert.equal(queue.items[0].phase, 'cancelled');
+});
+
+it('prevents a stale tab from starting a queue changed by another tab', async () => {
+  const initial = queueFixture();
+  initial.queue.add([sizedFile('first')]);
+  const reopened = queueFixture(initial.shared);
+  reopened.queue.add([sizedFile('next')]);
+  await initial.queue.start();
+  assert.match(initial.queue.message, /changed in another tab/i);
+  assert.equal(initial.events.length, 0);
+});

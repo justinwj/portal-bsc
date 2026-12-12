@@ -112,7 +112,11 @@ async function uploadResponse(response) {
   let body;
   try { body = await response.json(); }
   catch { throw new Error('Upload service returned an unexpected response. Check the previous upload status before retrying.'); }
-  if (!response.ok) throw new Error(body.message || 'Upload request did not complete. Inspect its status before retrying.');
+  if (!response.ok) {
+    const error = new Error(body?.message || 'Upload request did not complete. Inspect its status before retrying.');
+    if (body?.statusCode === response.status) error.statusCode = response.status;
+    throw error;
+  }
   return body;
 }
 form?.addEventListener('submit', async (event) => {
