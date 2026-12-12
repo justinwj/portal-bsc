@@ -5,9 +5,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { isAbsolute, join, resolve, posix, win32 } from 'node:path';
 import { Request } from 'express';
 import type { } from 'express-session';
-import { CouchDbService } from '../common/couchdb.service';
+import { CouchDbService, pendingUploadPageSize } from '../common/couchdb.service';
 import { isAccessibleAccount } from '../common/account-state';
-import { collectUsage, defaultPortalSettings, formatGB, parseStorageLimit, validateManagedCharge, validatePortalSettings, validateStorageLimit } from '../common/quota-policy';
+import { collectUsage, defaultPortalSettings, formatGB, parseStorageLimit, pendingUploadStates, validateManagedCharge, validatePortalSettings, validateStorageLimit } from '../common/quota-policy';
 import { UsersService } from '../users/users.service';
 import { SessionUser } from '../common/roles';
 import { UploadIntentDto, UploadPolicyDto } from './upload.dto';
@@ -446,6 +446,10 @@ export class ManagedStorage implements OnModuleDestroy {
       }
       if (!doc || doc.uploadedByUserId !== userId) throw new NotFoundException('Upload not found');
       this.valid(doc);
+      if (doc.upload.state === 'aborted') {
+        await this.roots();
+        await this.assertUploadAbsent(doc);
+      }
       return this.uploadStatus(doc);
     };
     // An already-started admission must settle before absence can be confirmed.
@@ -538,6 +542,17 @@ export class ManagedStorage implements OnModuleDestroy {
     });
   }
   protected async checkpoint(_name: string, _file: ManagedFile): Promise<void> { }
+
+  private async closeUploadHandle(handle: fs.FileHandle) {
+    try {
+      await handle.close();
+    } catch (error) {
+      this.blocked = true;
+      this.restartRequired = true;
+      this.uncertainHandles.add(handle);
+      throw error;
+    }
+  }
   private async liveSession(req: Request & {
     session?: any;
   }, file: ManagedFile) {
@@ -651,12 +666,10 @@ export class ManagedStorage implements OnModuleDestroy {
       let closed = true;
       if (handle) {
         try {
-          await handle.close();
+          await this.closeUploadHandle(handle);
         }
         catch {
           closed = false;
-          this.restartRequired = true;
-          this.uncertainHandles.add(handle);
         }
         handle = undefined;
       }
@@ -854,12 +867,17 @@ export class ManagedStorage implements OnModuleDestroy {
     } : {}) };
   }
 
-  private async ownedChunkUpload(id: string, req: UploadRequest): Promise<ManagedFile> {
+  private async ownedUpload(id: string, req: UploadRequest): Promise<ManagedFile> {
     if (!this.root || this.blocked || this.stopping) throw this.unavailable();
     await this.roots();
     const file = await this.document('portal_files', id);
     if (!file || file.uploadedByUserId !== req.session.user.id) throw new NotFoundException('Upload not found');
     this.valid(file);
+    return file;
+  }
+
+  private async ownedChunkUpload(id: string, req: UploadRequest): Promise<ManagedFile> {
+    const file = await this.ownedUpload(id, req);
     if (!file.upload.chunks) throw new ConflictException('This reservation does not use resumable chunks');
     return file;
   }
@@ -906,7 +924,7 @@ export class ManagedStorage implements OnModuleDestroy {
       }
       return { file, handle };
     } catch (error) {
-      await handle.close();
+      await this.closeUploadHandle(handle);
       throw error;
     }
   }
@@ -1000,7 +1018,7 @@ export class ManagedStorage implements OnModuleDestroy {
           return this.uploadStatus(await this.save('portal_files', file));
         });
       } finally {
-        await handle.close();
+        await this.closeUploadHandle(handle);
       }
     });
   }
@@ -1028,7 +1046,7 @@ export class ManagedStorage implements OnModuleDestroy {
         file.mimeType = await this.inspectUpload(handle, file.sizeBytes, file.originalFilename, req, signal);
         file.sha256 = digest;
       } finally {
-        await handle.close();
+        await this.closeUploadHandle(handle);
       }
       return this.users.coordinateStorage(async () => {
         const actor = await this.checkChunkCapacity(file, req);
@@ -1046,14 +1064,37 @@ export class ManagedStorage implements OnModuleDestroy {
     }, true);
   }
 
-  async cancelChunks(id: string, req: UploadRequest) {
+  async pendingUploads(req: UploadRequest) {
+    const owner = await this.account(req.session.user.id, req.session.user.sessionVersion ?? 0);
+    if (!this.configured) return { files: [], more: false };
+    const records = await this.database.listPendingUploads(owner._id, process.env.PORTAL_UPLOADS_STORAGE_ID!)
+      .catch(() => { throw new ServiceUnavailableException('Pending uploads are temporarily unavailable'); });
+    const labels: Record<string, string> = { 'cleanup-pending': 'Cleanup pending', quarantined: 'Recovery required' };
+    const files = records.slice(0, pendingUploadPageSize).map(record => {
+      this.valid(record);
+      const { state } = record.upload;
+      if (record.uploadedByUserId !== owner._id || !pendingUploadStates.includes(state)) throw this.unavailable();
+      const active = this.workers.has(owner._id + '\0' + record._id);
+      const label = active ? 'Active transfer' : (labels[state] ?? 'Pending reservation');
+      return { id: record._id, title: record.title, name: record.originalFilename, size: record.sizeBytes, state: label,
+        active, canCancel: !active && state !== 'quarantined' };
+    });
+    return { files, more: records.length > pendingUploadPageSize };
+  }
+
+  async cancelUpload(id: string, req: UploadRequest) {
     return this.users.coordinateStorage(async () => {
-      const file = await this.ownedChunkUpload(id, req);
-      await this.account(req.session.user.id, req.session.user.sessionVersion ?? 0);
-      if (this.workers.has(file.uploadedByUserId + '\0' + id) || completeStates.includes(file.upload.state)) {
-        throw new ConflictException('Pause the transfer before cancelling; completed files cannot be cancelled');
+      const file = await this.ownedUpload(id, req);
+      const actor = req.session.user;
+      await this.currentSession(req, actor.id, actor.sessionVersion ?? 0);
+      if (completeStates.includes(file.upload.state)) throw new ConflictException('The file already completed. Use Files to manage it.');
+      if (this.workers.has(file.uploadedByUserId + '\0' + id)) throw new ConflictException('Wait for the active upload operation before cancelling');
+      try {
+        if (file.upload.state === 'aborted') await this.assertUploadAbsent(file);
+        else await this.cleanup(file);
+      } catch {
+        throw new ServiceUnavailableException('Could not verify upload cleanup. Check Pending uploads before retrying.');
       }
-      if (file.upload.state !== 'aborted') await this.cleanup(file);
       return { id, state: 'aborted' };
     });
   }
@@ -1083,7 +1124,7 @@ export class ManagedStorage implements OnModuleDestroy {
       file = await this.save('portal_files', file);
     }
     const { handle } = await this.openChunkStaging(file);
-    await handle.close();
+    await this.closeUploadHandle(handle);
   }
 
   private async publishPrepared(file: ManagedFile, actor: any, req: UploadRequest) {
@@ -1136,6 +1177,17 @@ export class ManagedStorage implements OnModuleDestroy {
     file.upload.auditOutbox = [];
     return this.save('portal_files', file);
   }
+  private async assertUploadAbsent(file: ManagedFile) {
+    for (const directory of ['staging', 'objects', 'quarantine']) {
+      try {
+        await fs.lstat(join(this.root!, directory, file.storedFilename));
+        throw this.unavailable();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+  }
+
   private async cleanup(file: ManagedFile) {
     await this.roots();
     this.valid(file);
@@ -1170,13 +1222,14 @@ export class ManagedStorage implements OnModuleDestroy {
       file.upload.state = 'cleanup-pending';
       file = await this.save('portal_files', file);
     }
+    let links = BigInt(present.length);
     for (const directory of ['staging', 'objects']) {
       const path = join(this.root!, directory, file.storedFilename);
       try {
-        const info = await fs.lstat(path);
-        if (!info.isFile() || info.isSymbolicLink() || info.nlink > 2)
-          throw this.unavailable();
+        const info = await fs.lstat(path, { bigint: true });
+        if (!this.matchesIdentity(file, info) || info.nlink !== links) throw this.unavailable();
         await fs.unlink(path);
+        links--;
       }
       catch (error: any) {
         if (error.code !== 'ENOENT')
@@ -1184,6 +1237,7 @@ export class ManagedStorage implements OnModuleDestroy {
       }
       await this.syncDirectory(join(this.root!, directory));
     }
+    await this.assertUploadAbsent(file);
     file.upload.state = 'aborted';
     await this.save('portal_files', file);
     await this.checkpoint('cleaned', file);
@@ -1220,16 +1274,7 @@ export class ManagedStorage implements OnModuleDestroy {
         if (!registration)
           throw this.unavailable();
         if (['aborted', 'purged'].includes(file.upload.state)) {
-          for (const directory of ['staging', 'objects']) {
-            try {
-              await fs.lstat(join(this.root, directory, file.storedFilename));
-              throw this.unavailable();
-            }
-            catch (error: any) {
-              if (error.code !== 'ENOENT')
-                throw error;
-            }
-          }
+          await this.assertUploadAbsent(file);
           if (file.upload.state === 'purged') await this.deliver(file);
         }
         else if (file.upload.state === 'purging') {

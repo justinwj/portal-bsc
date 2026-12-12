@@ -52,3 +52,34 @@ Starting commit `a006076736398b19dd563a8c4193b126465ec20f`.
 The RED Chrome run reproduced the production navigation defect with a second upload in progress. It passed the two recovery cases and failed the completed-link case because Chrome changed the original tab to the file URL. All three browser tests passed after the template change. The localhost fixture checks per-chunk SHA-256, full-file SHA-256 and file identity while verifying separate tabs, continued queue processing, link persistence, manual reload and a lost chunk response. It uses the actual page and browser scripts with disposable HTTP fixture endpoints. Existing CI separately exercises the real CouchDB and Redis services.
 
 The Linux CI job runs the Chrome suite. To run it locally with Chrome installed, use `node --test --test-reporter=tap test/browser/upload-queue.test.cjs`. Set `PORTAL_TEST_CHROME` to the browser executable if Chrome is installed outside the standard location. A rollback to 7L-R1 restores the original same-tab link behavior without changing any browser queue records or upload journals.
+
+## 7L-R3 authoritative cancellation and lost queue recovery
+
+Starting commit `d59d72c812eb0c52e744f97ec0c1deb6da26c6c2`.
+
+### Using cancellation and recovery
+
+- **Remove unstarted file** clears a local entry without reserving storage. **Cancel upload** waits for the active operation when necessary, then reconciles and cancels the unfinished server reservation. The queue stops at that item. Use Start or Resume to continue with later files.
+- **Clear completed item** removes only the browser entry. Manage a published file from its Portal file page using the existing Recycle Bin. If publication finishes while cancellation is requested, the queue keeps the completed link.
+- **Pending uploads** opens separately from the queue. It reads the current account's server reservations and works without browser queue storage or the original file. An active worker must finish before cancellation can proceed from this page. A cleanup-pending reservation remains charged and can be retried. A quarantined reservation requires storage recovery.
+- **Cancelled ? storage released** follows authoritative server confirmation. Confirmed absence of a never-created reservation is reported separately. Interrupted responses and authorization or rate-limit failures preserve the existing identity for reconciliation. Navigation, reload and disconnection remain resumable.
+
+### Storage and compatibility
+
+Cancellation shares the existing storage coordination with chunk admission and publication. The server verifies the authenticated account and live session, checks for an active worker, and refuses cancellation once the upload has been published. Existing cleanup persists `cleanup-pending` before deletion, verifies file identity and links, synchronizes affected directories, checks for remaining aliases, and durably saves `aborted`. Personal and global quota then exclude the reservation. The aborted journal is retained and an idempotent retry verifies physical absence before confirming success. An uncertain handle close keeps storage blocked until restart recovery verifies it.
+
+The recovery page uses an additive, partial CouchDB index scoped to unfinished records. The query requires the account and storage UUID, reads at most 17 results, and displays up to 16. Existing admission allows at most two pending reservations per owner and sixteen globally. No file, user, quota, session, ACL or upload-journal format is migrated. The managed app provisions the index when enabled. A rollback to 7L-R2 understands the same journals and queue entries, and leaves the unused index in place. Its queue requires pausing before cancellation and it has no server-side Pending uploads page. Previously documented rollback boundaries for earlier releases still apply. [CouchDB query and index reference](https://docs.couchdb.org/en/stable/api/database/find.html).
+
+### TDD and verification
+
+- **RED:** Chrome reproduced the disabled Cancel button during an active chunk. The browser-controller and HTTP runs failed six new cases covering unavailable owner recovery, misleading success for an aborted journal with unexpected bytes, and cancellation during finalization or cleanup. Later fault fixtures showed that cancellation could report success with a quarantine alias still present or after an uncertain original-protocol handle close. A chunk handle close failure could also be bypassed by in-process recovery.
+- **GREEN and REFACTOR:** The queue now schedules cancellation at the current chunk boundary. The server reuses the existing cleanup journal and lock, verifies remaining aliases before marking the journal aborted, and provides authenticated, bounded recovery. The final targeted run passed 184 browser-controller and HTTP tests and all four real Chrome tests. It covered active-worker conflict, completion races, lost and failed DELETE acknowledgements, original-protocol reservations, and quota retention during cleanup failure. The real-service regression exercises orphan recovery after an app restart with a new Redis login.
+
+### Files changed
+
+- `public/js/queue-view.js`, `public/js/upload-queue.js`, `public/js/uploads.js`
+- `src/common/couchdb.service.ts`, `src/common/quota-policy.ts`
+- `src/files/managed-storage.service.ts`, `src/files/uploads.controller.ts`
+- `views/pending-uploads.hbs`, `views/uploads.hbs`
+- `src/files/managed-upload.http.test.ts`, `test/browser/upload-queue.test.cjs`, `test/integration/managed-uploads.test.ts`, `test/tooling/upload-browser.test.cjs`
+- `docs/development-session-7l.md`

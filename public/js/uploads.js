@@ -45,14 +45,15 @@ async function resumableTransfer(file, metadata, headers, status, cancelling = f
     location.assign('/files/' + encodeURIComponent(reservation.id));
     return;
   }
-  if (reservation.state === 'aborted') {
+  if (reservation.state === 'aborted' && !cancelling) {
     localStorage.removeItem(key);
     throw new Error('The previous transfer was cancelled. Submit again to start a new transfer.');
   }
   if (cancelling) {
-    await uploadResponse(await fetch(endpoint, { method: 'DELETE', headers }));
+    const outcome = await uploadResponse(await fetch(endpoint, { method: 'DELETE', headers }));
+    if (outcome?.id !== reservation.id || outcome.state !== 'aborted') throw new Error('Could not verify cancellation. Check it again.');
     localStorage.removeItem(key);
-    status.textContent = 'Upload cancelled and reservation released.';
+    status.textContent = 'Cancelled \u2014 storage released';
     return;
   }
   const { sha256 } = await import('/uploads/hash/sha2.js');

@@ -1,0 +1,30 @@
+<h1>Pending uploads</h1>
+<p>Unfinished uploads count against your storage limits. You can cancel them here without the original file. Find published files under <a href="/files">Files</a>.</p>
+{{#if cancelled}}
+<p role="status">Cancelled &mdash; storage released</p>
+{{/if}}
+{{#each files}}
+<article class="card">
+  <h2>{{title}}</h2>
+  <p>{{name}}. {{state}}. {{size}} bytes reserved.</p>
+  {{#if canCancel}}
+  <form method="POST" action="/uploads/{{id}}/cancel">
+    <input type="hidden" name="_csrf" value="{{../csrfToken}}" />
+    <label><input type="checkbox" name="confirm" value="yes" required /> Remove incomplete upload data and release the reservation</label>
+    <button type="submit">Cancel upload</button>
+  </form>
+  {{else}}
+  {{#if active}}
+  <p>Cancel from the active upload queue, or refresh this page once the current operation ends.</p>
+  {{else}}
+  <p>Storage recovery is required before this reservation can be cancelled.</p>
+  {{/if}}
+  {{/if}}
+</article>
+{{else}}
+<p>You have no pending uploads.</p>
+{{/each}}
+{{#if more}}
+<p>Showing the first 16 reservations. Refresh after resolving one to see more.</p>
+{{/if}}
+<p><a href="/uploads">Back to Upload</a></p>

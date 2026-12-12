@@ -99,6 +99,7 @@ function queueFixture(prior) {
         const row = remote.get(id);
         events.push(['complete', id]);
         if (fail.validation) throw Error('Archive validation failed');
+        await fail.onComplete?.();
         assert.equal(await sha(new Blob(row.bytes)), digest);
         row.state = 'committed';
         if (fail.complete) { fail.complete = false; throw Error('lost completion acknowledgement'); }
@@ -316,3 +317,65 @@ it('prevents a stale tab from starting a queue changed by another tab', async ()
   assert.match(initial.queue.message, /changed in another tab/i);
   assert.equal(initial.events.length, 0);
 });
+
+it('reports a completed publication if cancellation is requested during finalization', async () => {
+  const { queue, events, fail } = queueFixture();
+  queue.add([sizedFile('first'), sizedFile('second')]);
+  fail.onComplete = () => queue.cancel(queue.items[0].key);
+  await queue.start();
+  assert.equal(queue.items[0].phase, 'complete');
+  assert.equal(queue.items[1].phase, 'queued');
+  assert.match(queue.message, /already completed/i);
+  assert.deepEqual(events.map(event => event[0]), ['reserve', 'chunk', 'complete']);
+});
+
+it('retries cleanup-pending cancellation without reselecting an upload', async () => {
+  const first = queueFixture();
+  first.queue.add([sizedFile('first')]);
+  first.fail.validation = true;
+  await first.queue.start();
+  const [{ key, reservationId }] = first.queue.items;
+  first.shared.remote.get(reservationId).state = 'cleanup-pending';
+  const { queue, events } = queueFixture(first.shared);
+  assert.equal(queue.files.size, 0);
+  await queue.cancel(key);
+  assert.equal(queue.items[0].phase, 'cancelled');
+  assert.match(queue.message, /Cancelled.*storage released/);
+  assert.deepEqual(events.map(event => event[0]), ['reserve', 'chunk', 'complete', 'status', 'cancel']);
+});
+
+it('reconciles a publication that wins the race with the cancellation request', async () => {
+  const { queue, shared, fail, events } = queueFixture();
+  queue.add([sizedFile('first')]);
+  fail.validation = true;
+  await queue.start();
+  const [{ key, reservationId }] = queue.items;
+  queue.api.cancel = async () => {
+    shared.remote.get(reservationId).state = 'committed';
+    throw Object.assign(Error('Publication already committed'), { statusCode: 409 });
+  };
+  await queue.cancel(key);
+  assert.equal(queue.items[0].phase, 'complete');
+  assert.match(queue.message, /already completed/i);
+  assert.deepEqual(events.slice(-2).map(event => event[0]), ['status', 'status']);
+});
+
+for (const failure of [undefined, 401, 403, 429, 503]) {
+  it('keeps the pending identity when cancellation itself fails with ' + (failure ?? 'a network error'), async () => {
+    const initial = queueFixture();
+    initial.queue.add([sizedFile('draft')]);
+    initial.fail.chunk = true;
+    await initial.queue.start();
+    const { queue, shared } = queueFixture(initial.shared);
+    const [{ key, reservationId }] = queue.items;
+    queue.api.cancel = async () => { throw Object.assign(Error('Cancellation could not be verified'), { statusCode: failure }); };
+    await queue.cancel(key);
+    assert.doesNotMatch(queue.message, /storage released/);
+    assert.equal(queue.items[0].phase, 'pending');
+    assert.equal(JSON.parse(shared.saved)[0].reservationId, reservationId);
+    const reopened = queueFixture(shared).queue;
+    await reopened.cancel(key);
+    assert.equal(reopened.items[0].phase, 'cancelled');
+    assert.match(reopened.message, /storage released/);
+  });
+}

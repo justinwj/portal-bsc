@@ -185,6 +185,12 @@ async function uploadFixture() {
         }
         return json(200, status(row));
       }
+      if (req.method === 'DELETE') {
+        assert.equal(row.state, 'receiving');
+        row.state = 'aborted';
+        events.push({ name: file.name, action: 'cancel' });
+        return json(200, { id, state: row.state });
+      }
       assert.equal(req.method, 'POST');
       assert.equal(completion, 'complete');
       assert.equal(row.offset, file.size);
@@ -388,6 +394,37 @@ it('an interrupted response reconciles the remote chunk before resuming the queu
     assert.deepEqual(actions(files[0].name), ['reserve', 0, 'status', chunkBytes, 'complete']);
     assert.deepEqual(actions(files[1].name), ['reserve', 0, 'complete']);
   } finally {
+    await page.close();
+  }
+});
+
+it('active cancellation waits for the acknowledged chunk and leaves the next item queued', async () => {
+  const files = filesFixture(['cancel-active.txt', chunkBytes + 3, 18], ['after-cancel.txt', 9, 32]);
+  fixture.expect(files);
+  const release = fixture.holdFirstChunk(files[0].name);
+  const page = await openQueue('active-cancellation');
+  try {
+    await pick(page, '#queue-files', files);
+    await click(page, '#queue-start');
+    await until(() => actions(files[0].name).includes(0), 'Chunk did not start');
+    const cancel = queueRows + ':first-child [data-cancel]';
+    assert.equal(await page.evaluate("document.querySelector(" + JSON.stringify(cancel) + ").disabled"), false);
+    await page.evaluate('window.confirm = () => true');
+    await click(page, cancel);
+    assert.deepEqual(actions(files[0].name), ['reserve', 0]);
+    release();
+    await until(() => page.evaluate("document.getElementById('queue-status').textContent.includes('storage released')"),
+      'Queue did not report verified cancellation');
+    assert.deepEqual(actions(files[0].name), ['reserve', 0, 'status', 'cancel']);
+    assert.deepEqual(actions(files[1].name), []);
+    assert.match(await page.evaluate("document.querySelector('[data-remove]').textContent"), /Clear cancelled item/);
+    await click(page, queueRows + ':first-child [data-remove]');
+    await click(page, '#queue-start');
+    await waitForLinks(page, 1);
+    assert.deepEqual(actions(files[1].name), ['reserve', 0, 'complete']);
+    assert.equal(await page.evaluate("document.querySelector('[data-remove]').textContent"), 'Clear completed item');
+  } finally {
+    release();
     await page.close();
   }
 });

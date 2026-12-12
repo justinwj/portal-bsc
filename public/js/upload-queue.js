@@ -40,6 +40,8 @@ class UploadQueue {
     this.busy = false;
     this.paused = false;
     this.active = undefined;
+    this.transferring = false;
+    this.cancelRequested = undefined;
     this.message = '';
   }
 
@@ -139,6 +141,7 @@ class UploadQueue {
     } finally {
       this.busy = false;
       this.active = undefined;
+      this.cancelRequested = undefined;
       this.update();
     }
   }
@@ -150,7 +153,18 @@ class UploadQueue {
         if (this.paused) break;
         this.active = item.key;
         this.issues.delete(item.key);
-        await this.transfer(item);
+        this.transferring = true;
+        try {
+          await this.transfer(item);
+        } catch (error) {
+          if (this.cancelRequested !== item.key) throw error;
+        } finally {
+          this.transferring = false;
+        }
+        if (this.cancelRequested === item.key) {
+          await this.cancelReservation(item);
+          return;
+        }
       }
       this.note(this.paused ? 'Queue paused. Resume to continue.' : 'Queue complete.');
     });
@@ -253,34 +267,73 @@ class UploadQueue {
     this.record(item, complete);
   }
 
+  canCancel(item) {
+    return item.phase === 'pending' && (!this.busy || (this.transferring && this.active === item.key && !this.cancelRequested));
+  }
+
   cancel(key) {
+    if (this.busy) {
+      const item = this.items.find(candidate => candidate.key === key);
+      if (!item || !this.canCancel(item)) throw new Error('Wait for the current queue operation before cancelling this item.');
+      this.checkStorage();
+      this.cancelRequested = key;
+      this.paused = true;
+      this.note('Cancelling after the current operation.');
+      return;
+    }
     const item = this.changeableItem(key);
-    if (item.phase !== 'pending') throw new Error('There is no pending reservation to cancel.');
+    if (!this.canCancel(item)) throw new Error('There is no pending reservation to cancel.');
     return this.exclusive(async () => {
       this.active = item.key;
-      this.issues.delete(item.key);
-      this.note('Checking the reservation before cancellation.');
-      const id = item.reservationId ?? await this.api.reservationId(item.key);
-      let status;
-      try {
-        status = await this.api.status(id, { reservationKey: item.reservationId ? undefined : item.key });
-      } catch (error) {
-        if (item.reservationId || error?.statusCode !== 404 || error.code !== 'UPLOAD_RESERVATION_ABSENT') throw error;
-        item.phase = 'cancelled';
-        this.files.delete(item.key);
-        this.verified.delete(item.key);
-        this.persist();
-        this.note('Upload cancelled locally. No reservation was found.');
-        return;
-      }
-      if (status?.id !== id) throw new Error('Could not verify the reservation to cancel.');
-      this.record(item, status);
-      if (item.phase === 'pending') {
-        const result = await this.api.cancel(id);
-        if (result?.state !== 'aborted') throw new Error('Could not verify cancellation. Check it again.');
-        this.record(item, result);
-      }
-      this.note(item.phase === 'complete' ? 'The file already completed.' : 'Upload cancelled and reservation released.');
+      await this.cancelReservation(item);
     });
+  }
+
+  async cancelReservation(item) {
+    this.issues.delete(item.key);
+    if (item.phase === 'complete') {
+      this.note('The file already completed.');
+      return;
+    }
+
+    this.checkStorage();
+    this.note('Checking the reservation before cancellation.');
+    const id = item.reservationId ?? await this.api.reservationId(item.key);
+    let status;
+    try {
+      status = await this.api.status(id, { reservationKey: item.reservationId ? undefined : item.key });
+    } catch (error) {
+      if (item.reservationId || error?.statusCode !== 404 || error.code !== 'UPLOAD_RESERVATION_ABSENT') throw error;
+      item.phase = 'cancelled';
+      this.files.delete(item.key);
+      this.verified.delete(item.key);
+      this.persist();
+      this.note('Upload cancelled locally. No reservation was found.');
+      return;
+    }
+    if (status?.id !== id) throw new Error('Could not verify the reservation to cancel.');
+    if (['prepared', 'cleanup-pending', 'quarantined'].includes(status.state)) {
+      // These states cannot accept more chunks but still retain the reservation.
+      item.reservationId = id;
+      this.persist();
+    } else {
+      this.record(item, status);
+    }
+    if (item.phase === 'pending') {
+      let result;
+      try {
+        result = await this.api.cancel(id);
+      } catch (error) {
+        if (error?.statusCode !== 409) throw error;
+        const current = await this.api.status(id);
+        if (!['committed', 'aborted'].includes(current?.state)) throw error;
+        result = current;
+      }
+      if (result?.id !== id || !['aborted', 'committed'].includes(result.state)) {
+        throw new Error('Could not verify cancellation. Check it again.');
+      }
+      this.record(item, result);
+    }
+    this.note(item.phase === 'complete' ? 'The file already completed.' : 'Cancelled \u2014 storage released');
   }
 }

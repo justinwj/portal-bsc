@@ -54,6 +54,60 @@ describe('persistent managed uploads using real CouchDB and Redis',{concurrency:
 
 
 
+
+  it('7L-R3 recovers and cancels an orphan after restart with a new Redis login', async () => {
+    const first = await actor();
+    const prefix = Buffer.alloc(32 * 1024 * 1024, 'p'), size = BigInt(prefix.length + 3);
+    const ownerRecords = (await db.use('portal_files').list({ include_docs: true })).rows.map((row: any) => row.doc)
+      .filter((file: any) => file.storageId === storageId && !['aborted', 'purged'].includes(file.upload.state));
+    const currentGlobal = ownerRecords.reduce((sum: bigint, file: any) => sum + BigInt(file.sizeBytes), 0n);
+    const currentUser = ownerRecords.filter((file: any) => file.uploadedByUserId === owner._id)
+      .reduce((sum: bigint, file: any) => sum + BigInt(file.sizeBytes), 0n);
+    await replacePolicy({ ...baselinePolicy, defaultUserQuota: { mode: 'limited', bytes: String(currentUser + size) },
+      globalStorageQuota: { mode: 'limited', bytes: String(currentGlobal + size) } });
+    const reserve = (a: typeof first, title: string) => fetch(app.url + '/uploads/intents', {
+      method: 'POST', headers: { cookie: a.client.cookie, 'x-forwarded-proto': 'https',
+        'x-csrf-token': a.csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ title, originalFilename: 'real-orphan.txt', description: '', idempotencyKey: randomUUID(),
+        sizeBytes: String(size), protocol: 'chunks-v1' }),
+    });
+    const reserved = await reserve(first, 'Real orphan draft');
+    assert.equal(reserved.status, 201, await reserved.clone().text());
+    const { id } = await reserved.json() as { id: string };
+    ids.add(id);
+    const chunk = await fetch(app.url + '/uploads/' + id + '/chunks/0', {
+      method: 'PUT', headers: { cookie: first.client.cookie, 'x-forwarded-proto': 'https',
+        'x-csrf-token': first.csrf, 'content-type': 'application/octet-stream',
+        'x-chunk-sha256': createHash('sha256').update(prefix).digest('hex') }, body: new Uint8Array(prefix),
+    });
+    assert.equal(chunk.status, 200, await chunk.text());
+    const journal = await doc('portal_files', id);
+    const path = join(root, 'staging', journal.storedFilename);
+    assert.equal((await stat(path)).size, prefix.length);
+    await app.close();
+    await start();
+    const recovered = await actor(), other = await actor(name + '-member');
+    assert.notEqual(recovered.client.cookie, first.client.cookie);
+    const page = await recovered.client.request('/uploads/pending');
+    assert.equal(page.status, 200, page.body);
+    assert.match(page.body, /Real orphan draft/);
+    assert.doesNotMatch((await other.client.request('/uploads/pending')).body, /Real orphan draft/);
+    assert.equal((await reserve(recovered, 'Blocked while still charged')).status, 409);
+    const cancelled = await recovered.client.request('/uploads/' + id + '/cancel', { confirm: 'yes', _csrf: recovered.csrf });
+    assert.equal(cancelled.status, 200, cancelled.body);
+    assert.match(cancelled.body, /Cancelled.*storage released/);
+    assert.equal((await doc('portal_files', id)).upload.state, 'aborted');
+    await assert.rejects(stat(path), { code: 'ENOENT' });
+    assert.doesNotMatch((await recovered.client.request('/uploads/pending')).body, /Real orphan draft/);
+    assert.equal((await recovered.client.request('/download/' + id)).status, 404);
+    const replacement = await reserve(recovered, 'Admitted after quota release');
+    assert.equal(replacement.status, 201, await replacement.clone().text());
+    const reopened = await replacement.json() as { id: string };
+    ids.add(reopened.id);
+    assert.equal((await recovered.client.request('/uploads/' + reopened.id + '/cancel',
+      { confirm: 'yes', _csrf: recovered.csrf })).status, 200);
+  });
+
   it('7L queues genuine ZIP64 files just in time with exact global and per-user quotas', async () => {
     const { runInNewContext } = await import('node:vm');
     const { writeGeneratedZip } = await import('../fixtures/generated-zip');

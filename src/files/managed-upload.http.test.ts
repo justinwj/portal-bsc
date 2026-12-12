@@ -38,6 +38,10 @@ class UploadStore {
   async findUserByUsername(name:string){return (await this.listUsers()).find(u=>u.username===name)??null;}
   async saveUser(u:any){this.users.set(u._id,structuredClone(u));return structuredClone(u);}
   async listFiles(){if(this.failRead)throw Error('private-db-read');return structuredClone([...this.files.values()]);}
+  async listPendingUploads(ownerId: string, storageId: string) {
+    return (await this.listFiles()).filter(file => file.uploadedByUserId === ownerId && file.storageId === storageId
+      && ['reserved', 'receiving', 'prepared', 'cleanup-pending', 'quarantined'].includes(file.upload.state)).slice(0, 17);
+  }
   async findFileById(id:string){return structuredClone(this.files.get(id)??null);}
   async getPortalSettings(){if(this.failRead)throw Error('private-db-read');return structuredClone(this.settings);}
   async savePortalSettings(s:any){this.settings=structuredClone(s);return s;}
@@ -150,6 +154,181 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
     const status = await checking;
     assert.equal(status.status, 200);
     assert.equal((await status.json() as { id: string }).id, id);
+  });
+
+
+  it('7L-R3 discovers owner reservations and releases charge only after verified cleanup', async () => {
+    await confirm();
+    const owner = await actor(), other = await actor('member');
+    const reserve = (account: typeof owner, title: string, sizeBytes = '3') => account.client.request('/uploads/intents', {
+      title, originalFilename: 'sample.txt', description: '', sizeBytes, idempotencyKey: randomUUID(), protocol: 'chunks-v1',
+    }, 'POST', account.csrf);
+    const draft = await reserve(owner, 'Owner draft');
+    const { id } = JSON.parse(draft.body);
+    assert.equal(draft.status, 201, draft.body);
+    assert.equal((await reserve(other, 'Other user draft')).status, 201);
+    const completed = await upload(owner, Buffer.from('done'), 'completed.txt');
+    const body = Buffer.from('abc');
+    const response = await fetch(url + '/uploads/' + id + '/chunks/0', {
+      method: 'PUT', headers: { cookie: owner.client.cookie, 'x-csrf-token': owner.csrf, 'content-type': 'application/octet-stream',
+        'x-chunk-sha256': createHash('sha256').update(body).digest('hex') }, body: new Uint8Array(body),
+    });
+    assert.equal(response.status, 200, await response.text());
+    const staged = join(root, 'managed', 'staging', store.files.get(id).storedFilename);
+    store.settings.defaultUserQuota = { mode: 'limited', bytes: '7' };
+    store.settings.globalStorageQuota = { mode: 'limited', bytes: '10' };
+    const fresh = await actor(), page = await fresh.client.request('/uploads/pending');
+    assert.equal(page.status, 200, page.body);
+    assert.match(page.headers.get('cache-control')!, /no-store/);
+    assert.match(page.body, /Owner draft/);
+    assert.doesNotMatch(page.body, new RegExp('Other user draft|' + completed));
+    assert.equal((await browser().request('/uploads/pending')).status, 401);
+    const cancelPath = '/uploads/' + id + '/cancel';
+    assert.equal((await other.client.request(cancelPath, { confirm: 'yes' }, 'POST', other.csrf)).status, 404);
+    assert.equal((await fresh.client.request(cancelPath, { confirm: 'yes' }, 'POST')).status, 403);
+    assert.equal((await fresh.client.request(cancelPath, {}, 'POST', fresh.csrf)).status, 400);
+    assert.equal((await fresh.client.request('/uploads/' + completed + '/cancel', { confirm: 'yes' }, 'POST', fresh.csrf)).status, 409);
+    assert.equal((await fresh.client.request('/download/' + completed)).body, 'done');
+
+    const unlink = filesystem.unlink.bind(filesystem);
+    const fault = mock.method(filesystem, 'unlink', async path => {
+      if (path === staged) throw Object.assign(Error('private fixture fault'), { code: 'EACCES' });
+      return unlink(path);
+    });
+    const failed = await fresh.client.request(cancelPath, { confirm: 'yes' }, 'POST', fresh.csrf);
+    assert.equal(failed.status, 503, failed.body);
+    assert.doesNotMatch(failed.body, /storage released|private fixture/);
+    assert.equal(store.files.get(id).upload.state, 'cleanup-pending');
+    assert.equal((await readFile(staged)).toString(), 'abc');
+    assert.match((await fresh.client.request('/uploads/pending')).body, /Cleanup pending/);
+    assert.equal((await reserve(fresh, 'Too early', '1')).status, 409);
+    fault.mock.restore();
+
+    const cancelled = await fresh.client.request(cancelPath, { confirm: 'yes' }, 'POST', fresh.csrf);
+    assert.equal(cancelled.status, 200, cancelled.body);
+    assert.match(cancelled.body, /Cancelled.*storage released/);
+    assert.equal(store.files.get(id).upload.state, 'aborted');
+    await assert.rejects(stat(staged), { code: 'ENOENT' });
+    assert.equal((await fresh.client.request('/download/' + id)).status, 404);
+    const revision = store.files.get(id)._rev;
+    assert.equal((await fresh.client.request(cancelPath, { confirm: 'yes' }, 'POST', fresh.csrf)).status, 200);
+    assert.equal(store.files.get(id)._rev, revision);
+    assert.equal((await reserve(other, 'Global quota is free', '3')).status, 201);
+  });
+
+  it('7L-R3 refuses to cancel through an active chunk worker and reports the active reservation', async () => {
+    await confirm();
+    const owner = await actor(), storage = app.get(ManagedStorage) as unknown as { checkpoint(name: string): Promise<void> };
+    const result = await owner.client.request('/uploads/intents', { title: 'Active draft', originalFilename: 'active.txt',
+      description: '', sizeBytes: '3', idempotencyKey: randomUUID(), protocol: 'chunks-v1' }, 'POST', owner.csrf);
+    const { id } = JSON.parse(result.body);
+    assert.equal(result.status, 201);
+    let reached!: () => void, release!: () => void;
+    const writing = new Promise<void>(resolve => { reached = resolve; });
+    const finishing = new Promise<void>(resolve => { release = resolve; });
+    mock.method(storage, 'checkpoint', async (name: string) => {
+      if (name === 'chunk-synced') { reached(); await finishing; }
+    });
+    const chunk = fetch(url + '/uploads/' + id + '/chunks/0', {
+      method: 'PUT', headers: { cookie: owner.client.cookie, 'x-csrf-token': owner.csrf, 'content-type': 'application/octet-stream',
+        'x-chunk-sha256': createHash('sha256').update('abc').digest('hex') }, body: new Uint8Array(Buffer.from('abc')),
+    });
+    const cancel = () => owner.client.request('/uploads/' + id, undefined, 'DELETE', owner.csrf);
+    try {
+      await within(writing, 5000, 'Chunk did not reach its acknowledgement boundary');
+      const view = await owner.client.request('/uploads/pending');
+      assert.equal(view.status, 200);
+      assert.match(view.body, /Active transfer/);
+      assert.equal((await cancel()).status, 409);
+      assert.equal(store.files.get(id).upload.state, 'receiving');
+    } finally {
+      release();
+      await chunk;
+    }
+    assert.equal((await cancel()).status, 200);
+    assert.equal(store.files.get(id).upload.state, 'aborted');
+  });
+
+  it('7L-R3 does not confirm cancellation for an aborted journal with unexpected physical bytes', async () => {
+    await confirm();
+    const owner = await actor();
+    const reserved = await owner.client.request('/uploads/intents', { title: 'Unexpected bytes', originalFilename: 'pending.txt',
+      description: '', sizeBytes: '3', idempotencyKey: randomUUID(), protocol: 'chunks-v1' }, 'POST', owner.csrf);
+    const { id } = JSON.parse(reserved.body);
+    assert.equal(reserved.status, 201);
+    assert.equal((await owner.client.request('/uploads/' + id, undefined, 'DELETE', owner.csrf)).status, 200);
+    const staged = join(root, 'managed', 'staging', store.files.get(id).storedFilename);
+    await writeFile(staged, 'unrelated bytes');
+    assert.equal((await owner.client.request('/uploads/' + id, undefined, 'DELETE', owner.csrf)).status, 503);
+    assert.equal((await readFile(staged)).toString(), 'unrelated bytes');
+  });
+
+  it('7L-R3 keeps an incomplete upload charged when an unexpected quarantine alias remains', async () => {
+    await confirm();
+    const owner = await actor();
+    const result = await intent(owner, 3);
+    const { id } = JSON.parse(result.body);
+    assert.equal(result.status, 201);
+    const path = join(root, 'managed', 'quarantine', store.files.get(id).storedFilename);
+    await writeFile(path, 'unverified quarantine data');
+    const cancel = await owner.client.request('/uploads/' + id, undefined, 'DELETE', owner.csrf);
+    assert.equal(cancel.status, 503, cancel.body);
+    assert.notEqual(store.files.get(id).upload.state, 'aborted');
+    assert.equal((await readFile(path)).toString(), 'unverified quarantine data');
+  });
+
+  it('7L-R3 cancels an unused original-protocol reservation from a new owner login', async () => {
+    await confirm();
+    const initial = await actor(), result = await intent(initial, 3, 'original-protocol.txt');
+    assert.equal(result.status, 201, result.body);
+    const { id } = JSON.parse(result.body);
+    assert.equal(store.files.get(id).upload.chunks, undefined);
+    const owner = await actor(), page = await owner.client.request('/uploads/pending');
+    assert.match(page.body, /original-protocol\.txt/);
+    const cancelled = await owner.client.request('/uploads/' + id + '/cancel', { confirm: 'yes' }, 'POST', owner.csrf);
+    assert.equal(cancelled.status, 200, cancelled.body);
+    assert.equal(store.files.get(id).upload.state, 'aborted');
+  });
+
+  for (const protocol of ['original', 'chunks-v1']) it('7L-R3 refuses cancellation when a ' + protocol + ' handle may still be open', async () => {
+    await confirm();
+    const owner = await actor(), storage = app.get(ManagedStorage);
+    const reserved = await owner.client.request('/uploads/intents', {
+      title: 'Uncertain handle', originalFilename: 'uncertain.txt', description: '',
+      sizeBytes: protocol === 'original' ? '4' : '3', idempotencyKey: randomUUID(),
+      ...(protocol === 'chunks-v1' ? { protocol } : {}),
+    }, 'POST', owner.csrf);
+    assert.equal(reserved.status, 201);
+    const { id } = JSON.parse(reserved.body);
+    const staged = join(root, 'managed', 'staging', store.files.get(id).storedFilename);
+    const actualOpen = filesystem.open.bind(filesystem);
+    let release: (() => Promise<void>) | undefined;
+    mock.method(filesystem, 'open', async (path: any, flags: any, mode?: any) => {
+      const handle = await actualOpen(path, flags, mode);
+      if (path === staged && !release) {
+        release = handle.close.bind(handle);
+        mock.method(handle, 'close', async () => { throw Object.assign(Error('uncertain close'), { code: 'EIO' }); });
+      }
+      return handle;
+    });
+    try {
+      const body = Buffer.from('abc');
+      const chunk = protocol === 'chunks-v1';
+      const write = await fetch(url + '/uploads/' + id + (chunk ? '/chunks/0' : '/content'), {
+        method: 'PUT', headers: { cookie: owner.client.cookie, 'x-csrf-token': owner.csrf, 'content-type': 'application/octet-stream',
+          'x-chunk-sha256': createHash('sha256').update(body).digest('hex') }, body: new Uint8Array(body),
+      });
+      assert.equal(write.status, chunk ? 503 : 400);
+      assert.ok(release);
+      const cancellation = await owner.client.request('/uploads/' + id, undefined, 'DELETE', owner.csrf);
+      assert.equal(cancellation.status, 503, cancellation.body);
+      assert.equal(store.files.get(id).upload.state, 'receiving');
+      await assert.rejects(storage.recover());
+      assert.equal((await readFile(staged)).toString(), 'abc');
+    } finally {
+      mock.restoreAll();
+      await release?.();
+    }
   });
 
   it('7K shutdown interrupts ZIP inspection and retains the acknowledged resumable reservation', async () => {

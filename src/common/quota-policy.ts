@@ -10,6 +10,7 @@ export interface PortalSettings {
 }
 const GB = 1000000000n, MAX = 9007199254740991n;
 const modes = ['not-configured', 'unlimited'];
+export const pendingUploadStates = ['reserved', 'receiving', 'prepared', 'cleanup-pending', 'quarantined'];
 export const managedUploadStates = ['reserved','receiving','prepared','committed','cleanup-pending','aborted','quarantined','recycled','purging','purged'];
 export function validateManagedCharge(file:FileRecord):string {
   const upload=(file as any).upload;

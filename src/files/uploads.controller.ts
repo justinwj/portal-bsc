@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, HttpCode, NotFoundException, Param, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, ConflictException, Controller, Delete, Get, HttpCode, NotFoundException, Param, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { dirname, join } from 'node:path';
 import { AuthGuard, BrowserPage } from '../common/guards/auth.guard';
@@ -50,7 +50,30 @@ export class UploadsController {
   }
   @Delete('uploads/:id')
   cancel(@Param('id') id: string, @Req() req: Request & { session?: any }) {
-    return this.storage.cancelChunks(id, req);
+    return this.storage.cancelUpload(id, req);
+  }
+  @BrowserPage()
+  @Get('uploads/pending')
+  pendingUploads(@Req() req: Request, @Res() res: Response) {
+    return this.renderPendingUploads(req, res);
+  }
+  @Post('uploads/:id/cancel')
+  async cancelPendingUpload(@Param('id') id: string, @Body() _dto: FileLifecycleDto, @Req() req: Request, @Res() res: Response) {
+    try {
+      await this.storage.cancelUpload(id, req);
+    } catch (error) {
+      if (!(error instanceof ConflictException)) throw error;
+      return res.status(409).set('Cache-Control', 'private, no-store').render('workflow-error', {
+        title: 'Upload cancellation not completed', error: error.message, returnPath: '/uploads/pending',
+      });
+    }
+    return this.renderPendingUploads(req, res, true);
+  }
+  private async renderPendingUploads(req: Request, res: Response, cancelled = false) {
+    const pending = await this.storage.pendingUploads(req);
+    return res.status(200).set('Cache-Control', 'private, no-store').render('pending-uploads', {
+      title: 'Pending uploads', user: (req.session as any).user, ...pending, cancelled,
+    });
   }
   @Get('uploads/:id')
   status(

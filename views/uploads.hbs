@@ -7,6 +7,7 @@
 <p>Supported extensions: {{extensions}}.</p>
 <section class="card">
   <h2>Upload queue</h2>
+  <p><a href="/uploads/pending" target="_blank" rel="noopener noreferrer">Pending uploads (opens in a new tab)</a></p>
   <p>Review each file?s project and visibility before starting. Queue details stay in this browser profile. After reopening the page, reselect files to continue. Portal verifies the full SHA-256 of each pending upload against its original file.</p>
   <form id="upload-queue-form" data-owner="{{ownerId}}" data-project="{{#if invSysUpload}}invsys{{/if}}" method="POST" action="/uploads/intents">
     <input type="hidden" name="_csrf" value="{{csrfToken}}" />

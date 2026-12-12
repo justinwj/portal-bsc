@@ -2,7 +2,11 @@ import { Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { UserRole } from './roles';
 import { couchDbConnection } from '../config/couchdb.configuration';
-import type { PortalSettings, StorageLimit } from './quota-policy';
+import { pendingUploadStates, type PortalSettings, type StorageLimit } from './quota-policy';
+
+export const pendingUploadPageSize = 16;
+const pendingUploadIndex = 'pending-uploads-v1';
+const pendingUploadSelector = { type: 'file', schemaVersion: 2, 'upload.state': { $in: pendingUploadStates } };
 
 const nano = require('nano');
 
@@ -157,6 +161,12 @@ export class CouchDbService {
         }
       }
     }
+    if (process.env.PORTAL_UPLOADS_ENABLED === 'true') {
+      await this.db.use('portal_files').createIndex({
+        ddoc: pendingUploadIndex, name: pendingUploadIndex,
+        index: { fields: ['uploadedByUserId', 'storageId'], partial_filter_selector: pendingUploadSelector },
+      });
+    }
   }
 
   async createUser(user: Omit<UserRecord, '_id' | 'createdAt' | 'updatedAt'>): Promise<UserRecord> {
@@ -245,6 +255,16 @@ export class CouchDbService {
       return (result.rows || []).map((row: any) => row.doc).filter(Boolean);
     }
     return Array.from(this.inMemory.files.values());
+  }
+
+  async listPendingUploads(ownerId: string, storageId: string): Promise<FileRecord[]> {
+    if (!this.db) throw new Error('Persistent CouchDB is required for pending uploads');
+    const result = await this.db.use('portal_files').find({
+      selector: { ...pendingUploadSelector, uploadedByUserId: ownerId, storageId },
+      use_index: [pendingUploadIndex, pendingUploadIndex], allow_fallback: false, limit: pendingUploadPageSize + 1,
+    });
+    if (result.warning || !Array.isArray(result.docs)) throw new Error('Pending upload index could not be verified');
+    return result.docs;
   }
 
   async findFileById(id: string): Promise<FileRecord | null> {

@@ -99,7 +99,8 @@ function mountUploadQueue(element) {
       const issue = queue.issues.get(item.key);
       if (issue) row.state.textContent = issue;
       else if (complete) row.state.textContent = 'Completed';
-      else if (cancelled) row.state.textContent = 'Cancelled';
+      else if (cancelled) row.state.textContent = item.reservationId ? 'Cancelled \u2014 storage released' : 'Cancelled locally';
+      else if (queue.cancelRequested === item.key) row.state.textContent = 'Cancelling after the current operation';
       else if (queue.active === item.key) row.state.textContent = 'Processing';
       else if (!queue.files.has(item.key)) row.state.textContent = 'Reselect file';
       else row.state.textContent = item.phase === 'pending' ? 'Ready to resume' : 'Queued';
@@ -107,10 +108,10 @@ function mountUploadQueue(element) {
       row.reselect.hidden = complete || cancelled || queue.files.has(item.key);
       row.attach.disabled = queue.busy;
       row.remove.hidden = item.phase === 'pending';
-      row.remove.textContent = complete || cancelled ? 'Clear item' : 'Remove unstarted file';
+      row.remove.textContent = complete ? 'Clear completed item' : cancelled ? 'Clear cancelled item' : 'Remove unstarted file';
       row.remove.disabled = queue.busy;
       row.cancel.hidden = item.phase !== 'pending';
-      row.cancel.disabled = queue.busy;
+      row.cancel.disabled = !queue.canCancel(item);
       row.link.hidden = !complete;
       if (complete) row.link.href = '/files/' + encodeURIComponent(item.reservationId);
     }
@@ -188,6 +189,6 @@ if (uploadQueueForm) {
     mountUploadQueue(uploadQueueForm);
   } catch {
     document.getElementById('queue-status').textContent =
-      'Saved queue metadata or browser storage is unavailable. Check this browser profile before continuing.';
+      'Saved queue metadata or browser storage is unavailable. Use Pending uploads to recover unfinished reservations.';
   }
 }
