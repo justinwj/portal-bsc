@@ -216,6 +216,23 @@ async function waitForLinks(page, count) {
   }, 'Queue did not render ' + count + ' completion links');
 }
 
+async function assertAcknowledgementHighlight(page, expectedName, expectedText) {
+  const highlighted = await page.evaluate("Array.from(document.querySelectorAll('#queue-rows li')).flatMap(row => {" +
+    "const text = row.querySelector('[data-acknowledged]'); const style = getComputedStyle(text);" +
+    "if (style.textDecorationLine !== 'underline') return [];" +
+    "const range = document.createRange(); range.selectNodeContents(text);" +
+    'return [{ name: row.querySelector("[data-name]").textContent, text: text.textContent,' +
+    'status: row.querySelector("[data-state]").textContent, color: style.textDecorationColor,' +
+    'thickness: style.textDecorationThickness, fits: range.getBoundingClientRect().width <= text.clientWidth }]; })');
+  if (expectedName) {
+    assert.deepEqual(highlighted, [{
+      name: expectedName, text: expectedText, status: 'Processing', color: 'rgb(46, 230, 76)', thickness: '2px', fits: true,
+    }]);
+  } else {
+    assert.deepEqual(highlighted, []);
+  }
+}
+
 function actions(name) {
   return fixture.events.filter(event => event.name === name).map(({ action, offset }) => offset === undefined ? action : offset);
 }
@@ -223,15 +240,21 @@ function actions(name) {
 it('opens the completed file in another tab while the original queue finishes all files', { timeout: 45_000 }, async () => {
   const files = filesFixture(['first.txt', 13, 41], ['active.txt', chunkBytes + 7, 77], ['last.txt', 17, 113]);
   fixture.expect(files);
+  const releaseFirst = fixture.holdFirstChunk('first.txt');
   const release = fixture.holdFirstChunk('active.txt');
   const original = await openQueue('completion-links');
   let completed;
   try {
     await original.evaluate('window.queueDocument = true');
     await pick(original, '#queue-files', files);
+    await assertAcknowledgementHighlight(original);
     await click(original, '#queue-start');
+    await until(() => actions('first.txt').includes(0), 'First file did not begin uploading');
+    await assertAcknowledgementHighlight(original, 'first.txt', '0 of 13 bytes acknowledged');
+    releaseFirst();
     await until(() => actions('active.txt').includes(0), 'Second file did not begin uploading');
     const [firstLink] = await waitForLinks(original, 1);
+    await assertAcknowledgementHighlight(original, 'active.txt', '0 of 16,777,223 bytes acknowledged');
     assert.deepEqual(actions('active.txt'), ['reserve', 0]);
     assert.deepEqual(actions('last.txt'), []);
 
@@ -252,6 +275,7 @@ it('opens the completed file in another tab while the original queue finishes al
     release();
 
     const links = await waitForLinks(original, 3);
+    await assertAcknowledgementHighlight(original);
     assert.equal(await original.evaluate('window.queueDocument'), true);
     assert.equal(await original.evaluate('location.href'), original.url);
     assert.deepEqual(links.map(link => link.href),
@@ -270,6 +294,7 @@ it('opens the completed file in another tab while the original queue finishes al
     await click(original, queueRows + ':first-child [data-remove]');
     assert.deepEqual(await waitForLinks(original, 2), links.slice(1));
   } finally {
+    releaseFirst();
     release();
     await completed?.close();
     await original.close();
@@ -286,9 +311,18 @@ it('manual reload requires reselection and resumes from the acknowledged chunk',
     await pick(page, '#queue-files', files);
     await click(page, '#queue-start');
     await until(() => actions(files[0].name).includes(0), 'First chunk did not start');
-    await click(page, '#queue-pause');
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+    await assertAcknowledgementHighlight(page, files[0].name, '0 of 16,777,221 bytes acknowledged');
+    await page.evaluate("document.getElementById('queue-pause').focus()");
+    const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+    await page.send('Input.dispatchKeyEvent', { type: 'keyDown', text: '\r', ...enter });
+    await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...enter });
+    await until(() => page.evaluate("document.getElementById('queue-pause').disabled"), 'Keyboard activation did not pause the queue');
+    await assertAcknowledgementHighlight(page);
     release();
     await until(() => page.evaluate("document.getElementById('queue-status').textContent.includes('Queue paused.')"), 'Queue did not pause');
+    assert.equal(await page.evaluate("document.querySelector('[data-acknowledged]').textContent"),
+      '16,777,216 of 16,777,221 bytes acknowledged');
     await page.send('Page.reload');
     await pageReady(page);
     await until(() => page.evaluate("!window.queueDocument && !document.querySelector('[data-reselect]').hidden"),
@@ -314,6 +348,7 @@ it('an interrupted response reconciles the remote chunk before resuming the queu
     await click(page, '#queue-start');
     await until(() => page.evaluate("document.getElementById('queue-status').textContent.includes('Chunk response interrupted')"),
       'Queue did not report the interrupted transfer');
+    await assertAcknowledgementHighlight(page);
     assert.deepEqual(actions(files[0].name), ['reserve', 0]);
     assert.deepEqual(actions(files[1].name), []);
     await click(page, '#queue-start');
@@ -372,6 +407,7 @@ it('an expired queue uses fresh owner-bound CSRF and resumes the same reservatio
     release();
     await until(() => page.evaluate("document.getElementById('queue-status').textContent.includes('Sign in again')"),
       'Queue did not explain the need to sign in again');
+    await assertAcknowledgementHighlight(page);
     assert.deepEqual(actions(name), ['reserve', 0]);
     assert.deepEqual(actions(files[1].name), []);
 
@@ -382,8 +418,16 @@ it('an expired queue uses fresh owner-bound CSRF and resumes the same reservatio
     assert.deepEqual(actions(name), ['reserve', 0]);
 
     fixture.auth(owner, { owner, csrf: 'new-queue-csrf', minutes: 60 });
-    await click(page, '#queue-start');
+    const releaseNext = fixture.holdFirstChunk(files[1].name);
+    try {
+      await click(page, '#queue-start');
+      await until(() => actions(files[1].name).includes(0), 'Queue did not advance after reauthentication');
+      await assertAcknowledgementHighlight(page, files[1].name, '0 of 9 bytes acknowledged');
+    } finally {
+      releaseNext();
+    }
     await waitForLinks(page, 2);
+    await assertAcknowledgementHighlight(page);
     assert.deepEqual(actions(name), ['reserve', 0, 'status', chunkBytes, 'complete']);
     assert.deepEqual(actions(files[1].name), ['reserve', 0, 'complete']);
     assert.ok(fixture.authEvents.some(event => event.owner === owner && event.action === 'resume-request' && event.csrf === 'new-queue-csrf'));

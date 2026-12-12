@@ -140,6 +140,9 @@ function mountUploadQueue(element) {
       if (complete) finished++;
       row.fileProgress.textContent = formatter.format(item.acknowledged) + ' of ' + formatter.format(total) + ' bytes acknowledged';
       const issue = queue.issues.get(item.key);
+      const highlight = queue.active === item.key && queue.transferring && !queue.paused
+        && !complete && !cancelled && !issue;
+      row.fileProgress.classList.toggle('upload-acknowledgement-active', highlight);
       if (issue) row.state.textContent = issue;
       else if (complete) row.state.textContent = 'Completed';
       else if (cancelled) row.state.textContent = item.reservationId ? 'Cancelled \u2014 storage released' : 'Cancelled locally';

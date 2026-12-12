@@ -141,6 +141,11 @@ th, td {
 .upload-queue-items .grid {
   margin: 0.75rem 0;
 }
+.upload-acknowledgement-active {
+  text-decoration: underline 2px #2ee64c;
+  text-underline-offset: 0.2em;
+  text-decoration-skip-ink: none;
+}
 .upload-queue-items [hidden] {
   display: none;
 }
