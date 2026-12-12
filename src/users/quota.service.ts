@@ -31,7 +31,7 @@ export class QuotaService {
           const complete = usage.complete && usage.attributionComplete;
           return { id: user._id, username: user.username, role: user.role, status: accountStatus(user),
             source: override ? 'Individual override' : 'Default quota', input: override ? storageText(override) : 'inherit',
-            effective: storageLabel(effective), knownBytes: bytes.toString(), knownGb: formatGB(bytes),
+            effective: storageLabel(effective), maxFileInput: user.maxFileSizeOverride == null ? 'inherit' : storageText(validateStorageLimit(user.maxFileSizeOverride)), knownBytes: bytes.toString(), knownGb: formatGB(bytes),
             usageStatus: limitStatus(effective, bytes, complete), remaining: remainingBytes(effective, bytes, complete), incomplete: !complete };
         }) };
     } catch { throw new ServiceUnavailableException('An individual quota policy is invalid. No default override was substituted.'); }

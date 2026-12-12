@@ -16,6 +16,18 @@ import { managedVisibility, ManagedVisibility } from '../common/file-visibility'
 const POLICY = 'managed-upload-policy', STORAGE = 'managed-storage-registration';
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const idPattern = /^upload-[a-f0-9]{64}$/;
+const sha256Pattern = /^[a-f0-9]{64}$/;
+const MiB = 1024 * 1024;
+
+type UploadRequest = Request & { session?: any };
+
+function configuredChunkBytes() {
+  const bytes = Number(process.env.PORTAL_UPLOAD_CHUNK_BYTES ?? 32 * MiB);
+  if (!Number.isSafeInteger(bytes) || bytes < 16 * MiB || bytes > 64 * MiB) {
+    throw new Error('PORTAL_UPLOAD_CHUNK_BYTES must be an integer between 16 and 64 MiB');
+  }
+  return bytes;
+}
 export interface ManagedFile {
   _id: string;
   _rev?: string;
@@ -51,6 +63,7 @@ export interface ManagedFile {
     sessionDigest: string;
     expiresAt: string;
     auditOutbox: any[];
+    chunks?: { version: 1; chunkBytes: number; offset: number };
     identity?: {
       dev: string;
       ino: string;
@@ -114,6 +127,15 @@ export class ManagedStorage implements OnModuleDestroy {
       || (doc.accessModel === 'owner-acl-v2' && (!['all-members','selected-members','private'].includes(doc.visibility) || (doc.visibility !== 'selected-members' && doc.sharedWithUserIds.length !== 0)))
       || !Array.isArray(doc.upload.auditOutbox) || doc.upload.auditOutbox.length > 100)
       throw this.unavailable();
+    const chunks = doc.upload.chunks;
+    if (chunks !== undefined && (!chunks || chunks.version !== 1 || !Number.isSafeInteger(chunks.chunkBytes)
+      || chunks.chunkBytes < 16 * MiB || chunks.chunkBytes > 64 * MiB || !Number.isSafeInteger(chunks.offset)
+      || chunks.offset < 0 || chunks.offset > doc.sizeBytes
+      || (chunks.offset !== doc.sizeBytes && chunks.offset % chunks.chunkBytes !== 0)
+      || (chunks.offset > 0 && !doc.upload.identity)
+      || (['prepared', 'committed'].includes(doc.upload.state) && chunks.offset !== doc.sizeBytes))) {
+      throw this.unavailable();
+    }
     if (doc.upload.state === 'committed' && !/^[a-f0-9]{64}$/.test(doc.sha256))
       throw this.unavailable();
   }
@@ -296,6 +318,14 @@ export class ManagedStorage implements OnModuleDestroy {
       throw this.unavailable();
     return { files: files as unknown as ManagedFile[], usage };
   }
+  private fileSizeAllowed(bytes: bigint, defaultBytes: string, user: { maxFileSizeOverride?: unknown }) {
+    if (user.maxFileSizeOverride == null) return bytes <= BigInt(defaultBytes);
+    const limit = validateStorageLimit(user.maxFileSizeOverride);
+    if (limit.mode === 'unlimited') return true;
+    if (limit.mode === 'limited') return bytes <= BigInt(limit.bytes);
+    throw this.unavailable();
+  }
+
   private async capacity(user: any, extra: bigint) {
     const stored = await this.database.getPortalSettings(), policy = validatePortalSettings(stored), personal = user.storageQuotaOverride == null ? policy.defaultUserQuota : validateStorageLimit(user.storageQuotaOverride);
     if (policy.globalStorageQuota.mode === 'not-configured' || personal.mode === 'not-configured')
@@ -340,27 +370,27 @@ export class ManagedStorage implements OnModuleDestroy {
         const policy = await this.policy(), user = await this.account(req.session.user.id, req.session.user.sessionVersion ?? 0);
         for (const pending of await this.database.listFiles()) {
           const file = pending as unknown as ManagedFile;
-          if (file.schemaVersion === 2 && file.upload?.state === 'reserved' && new Date(file.upload.expiresAt).getTime() <= Date.now())
+          if (file.schemaVersion === 2 && !file.upload?.chunks && file.upload?.state === 'reserved' && new Date(file.upload.expiresAt).getTime() <= Date.now())
             await this.cleanup(file);
         }
         uploadExtension(dto.originalFilename);
         if (!/^(0|[1-9]\d{0,15})$/.test(dto.sizeBytes) || BigInt(dto.sizeBytes) > BigInt(Number.MAX_SAFE_INTEGER))
           throw new BadRequestException('Invalid exact byte size');
-        if (BigInt(dto.sizeBytes) > BigInt(policy.maxFileBytes))
-          throw new PayloadTooLargeException('File exceeds the configured maximum upload size');
         const fields = [dto.originalFilename, dto.title, dto.description, dto.sizeBytes];
         const visibility = dto.visibility ?? 'all-members';
         const id = 'upload-' + createHash('sha256').update(user._id + '\0' + dto.idempotencyKey).digest('hex');
-        const fingerprint = createHash('sha256').update(JSON.stringify([...fields, visibility])).digest('hex');
+        const fingerprint = createHash('sha256').update(JSON.stringify(dto.protocol ? [...fields, visibility, dto.protocol] : [...fields, visibility])).digest('hex');
         const existing = await this.document('portal_files', id);
         if (existing) {
           this.valid(existing);
           const legacyFingerprint = createHash('sha256').update(JSON.stringify(fields)).digest('hex');
-          const legacyRetry = existing.upload.fingerprint === legacyFingerprint && (dto.visibility === undefined || dto.visibility === 'private');
+          const legacyRetry = !dto.protocol && existing.upload.fingerprint === legacyFingerprint && (dto.visibility === undefined || dto.visibility === 'private');
           if (existing.upload.fingerprint !== fingerprint && !legacyRetry)
             throw new ConflictException('Retry key already belongs to a different upload');
-          return { id, state: existing.upload.state };
+          return this.uploadStatus(existing);
         }
+        if (!this.fileSizeAllowed(BigInt(dto.sizeBytes), policy.maxFileBytes, user))
+          throw new PayloadTooLargeException('File exceeds the configured maximum upload size');
         const files = await this.capacity(user, BigInt(dto.sizeBytes)), pending = files.filter(f => f.schemaVersion === 2 && !['aborted', 'committed'].includes(f.upload.state));
         if (files.filter(f => f.schemaVersion === 2 && f.uploadedByUserId === user._id && f.upload.state !== 'aborted').length >= this.objectBudget() || files.length >= 50000 || files.filter(f => f.uploadedByUserId === user._id).length >= 10000)
           throw new ConflictException('Managed object or retained journal capacity has been reached');
@@ -369,11 +399,12 @@ export class ManagedStorage implements OnModuleDestroy {
         const now = new Date().toISOString();
         const file: ManagedFile = {
           _id: id, type: 'file', schemaVersion: 2, storageScope: 'portal-managed', storageId: process.env.PORTAL_UPLOADS_STORAGE_ID!, accessModel: 'owner-acl-v2', uploadedByUserId: user._id, sharedWithUserIds: [], shareOwnerVersion: user.sessionVersion ?? 0, storedFilename: randomUUID(), originalFilename: dto.originalFilename, title: dto.title, description: dto.description, visibility, allowedRoles: [], category: 'managed', mimeType: 'application/octet-stream', sizeBytes: Number(dto.sizeBytes), sha256: '', scanResult: 'not-scanned', createdAt: now, updatedAt: now,
-          upload: { state: 'reserved', declaredBytes: dto.sizeBytes, reservedBytes: dto.sizeBytes, fingerprint, sessionVersion: user.sessionVersion ?? 0, sessionDigest: createHash('sha256').update(req.sessionID).digest('hex'), expiresAt: new Date(Date.now() + 600000).toISOString(), auditOutbox: [] }
+          upload: { state: 'reserved', declaredBytes: dto.sizeBytes, reservedBytes: dto.sizeBytes, fingerprint, sessionVersion: user.sessionVersion ?? 0, sessionDigest: createHash('sha256').update(req.sessionID).digest('hex'), expiresAt: new Date(Date.now() + 600000).toISOString(), auditOutbox: [],
+            ...(dto.protocol ? { chunks: { version: 1, chunkBytes: configuredChunkBytes(), offset: 0 } } : {}) }
         };
         await this.save('portal_files', file);
         await this.checkpoint('reserved', file);
-        return { id, state: 'reserved' };
+        return this.uploadStatus(file);
       }
       catch (error) {
         if (error instanceof HttpException)
@@ -385,7 +416,7 @@ export class ManagedStorage implements OnModuleDestroy {
   }
   async status(id: string, userId: string) {
     const doc = await this.document('portal_files', id); if (!doc || doc.uploadedByUserId !== userId)
-      throw new NotFoundException('Upload not found'); this.valid(doc); return { id: doc._id, state: doc.upload.state };
+      throw new NotFoundException('Upload not found'); this.valid(doc); return this.uploadStatus(doc);
   }
   async lookup(id: string) { return this.document('portal_files', id); }
   async canRead(file: any, user: SessionUser) {
@@ -477,7 +508,7 @@ export class ManagedStorage implements OnModuleDestroy {
   private async liveSession(req: Request & {
     session?: any;
   }, file: ManagedFile) {
-    if (createHash('sha256').update(req.sessionID).digest('hex') !== file.upload.sessionDigest)
+    if (!file.upload.chunks && createHash('sha256').update(req.sessionID).digest('hex') !== file.upload.sessionDigest)
       throw new ForbiddenException('Use the original current login for this upload');
     const current: any = await new Promise((resolve, reject) => req.sessionStore.get(req.sessionID, (error, session) => error ? reject(error) : resolve(session)));
     if (!current?.user || current.user.id !== file.uploadedByUserId || new Date(current.cookie?.expires ?? 0).getTime() <= Date.now())
@@ -498,6 +529,7 @@ export class ManagedStorage implements OnModuleDestroy {
         throw new NotFoundException('Upload not found');
       this.valid(doc);
       file = doc;
+      if (file.upload.chunks) throw new ConflictException('Use the resumable protocol for this reservation');
       await this.liveSession(req, file);
       if (file.upload.state === 'committed')
         throw new ConflictException('Upload already committed; inspect its status');
@@ -554,30 +586,10 @@ export class ManagedStorage implements OnModuleDestroy {
         await this.policy();
         const actor = await this.liveSession(req, file!);
         const max = await this.policy();
-        if (BigInt(file!.sizeBytes) > BigInt(max.maxFileBytes))
+        if (!this.fileSizeAllowed(BigInt(file!.sizeBytes), max.maxFileBytes, actor))
           throw new ConflictException('The upload-size policy changed');
         await this.capacity(actor, 0n);
-        const source = join(this.root!, 'staging', file!.storedFilename), target = join(this.root!, 'objects', file!.storedFilename), info = await fs.lstat(source, { bigint: true });
-        if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size !== BigInt(file!.sizeBytes))
-          throw this.unavailable();
-        await fs.link(source, target);
-        await this.syncDirectory(join(this.root!, 'objects'));
-        await this.checkpoint('linked', file!);
-        await fs.unlink(source);
-        await this.syncDirectory(join(this.root!, 'staging'));
-        await this.checkpoint('promoted', file!);
-        const final = await fs.lstat(target, { bigint: true });
-        if (final.ino !== info.ino || final.dev !== info.dev || final.nlink !== 1n)
-          throw this.unavailable();
-        file!.upload.state = 'committed';
-        file!.updatedAt = new Date().toISOString();
-        this.event(file!, 'file.uploaded', actor, req, { sizeBytes: file!.sizeBytes, sha256: file!.sha256 });
-        file = await this.save('portal_files', file!);
-        await this.checkpoint('committed', file!);
-        const verified = await this.document('portal_files', id);
-        this.valid(verified);
-        if (verified.upload.state !== 'committed' || verified.sha256 !== file!.sha256)
-          throw this.unavailable();
+        file = await this.publishPrepared(file!, actor, req);
       });
       await this.users.coordinateStorage(() => this.deliver(file!));
       return { id, state: 'committed' };
@@ -626,6 +638,269 @@ export class ManagedStorage implements OnModuleDestroy {
       done();
     }
   }
+
+  private uploadStatus(file: ManagedFile) {
+    const chunks = file.upload.chunks;
+    return { id: file._id, state: file.upload.state, ...(chunks ? {
+      protocol: 'chunks-v1', offset: chunks.offset, chunkBytes: chunks.chunkBytes,
+    } : {}) };
+  }
+
+  private async ownedChunkUpload(id: string, req: UploadRequest): Promise<ManagedFile> {
+    if (!this.root || this.blocked || this.stopping) throw this.unavailable();
+    await this.roots();
+    const file = await this.document('portal_files', id);
+    if (!file || file.uploadedByUserId !== req.session.user.id) throw new NotFoundException('Upload not found');
+    this.valid(file);
+    if (!file.upload.chunks) throw new ConflictException('This reservation does not use resumable chunks');
+    return file;
+  }
+
+  private async checkChunkCapacity(file: ManagedFile, req: UploadRequest) {
+    const actor = await this.liveSession(req, file);
+    const policy = await this.policy();
+    if (!this.fileSizeAllowed(BigInt(file.sizeBytes), policy.maxFileBytes, actor)) throw new ConflictException('The upload-size policy changed');
+    await this.capacity(actor, 0n);
+    return actor;
+  }
+
+  private matchesIdentity(file: ManagedFile, info: { dev: bigint; ino: bigint; isFile(): boolean }) {
+    return info.isFile() && file.upload.identity?.dev === info.dev.toString()
+      && file.upload.identity.ino === info.ino.toString();
+  }
+
+  private async openChunkStaging(file: ManagedFile) {
+    const path = join(this.root!, 'staging', file.storedFilename);
+    const flags = constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    if (file.upload.state === 'reserved') {
+      file.upload.state = 'receiving';
+      file = await this.save('portal_files', file);
+    }
+    const handle = file.upload.identity
+      ? await fs.open(path, flags)
+      : await fs.open(path, flags | constants.O_CREAT | constants.O_EXCL, 0o600);
+    try {
+      const info = await handle.stat({ bigint: true }), offset = BigInt(file.upload.chunks!.offset);
+      if (!info.isFile() || info.nlink !== 1n || info.size < offset || info.size > BigInt(file.sizeBytes)) {
+        throw this.unavailable();
+      }
+      if (file.upload.identity) {
+        if (!this.matchesIdentity(file, info)) throw this.unavailable();
+        if (info.size !== offset) {
+          await handle.truncate(Number(offset));
+          await handle.sync();
+        }
+      } else {
+        await handle.sync();
+        await this.syncDirectory(join(this.root!, 'staging'));
+        file.upload.identity = { dev: info.dev.toString(), ino: info.ino.toString() };
+        file = await this.save('portal_files', file);
+      }
+      return { file, handle };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  }
+
+  private async withChunkWorker<T>(id: string, req: UploadRequest, run: (file: ManagedFile) => Promise<T>, finalizing = false) {
+    let done!: () => void, active = false;
+    const finished = new Promise<void>(resolve => { done = resolve; });
+    const ownerPrefix = req.session.user.id + '\0';
+    const key = ownerPrefix + id;
+    const file = await this.users.coordinateStorage(async () => {
+      const current = await this.ownedChunkUpload(id, req);
+      await this.liveSession(req, current);
+      if (['committed', 'aborted'].includes(current.upload.state)) return current;
+      if (!['reserved', 'receiving'].includes(current.upload.state)) throw this.unavailable();
+      if (this.workers.size >= 2 || [...this.workers.keys()].some(existing => existing.startsWith(ownerPrefix))) {
+        throw new ConflictException('An upload is already active; try again later');
+      }
+      await this.checkChunkCapacity(current, req);
+      this.workers.set(key, { abort: () => req.destroy(), done: finished });
+      active = true;
+      return current;
+    });
+    const timer = setTimeout(() => req.destroy(), (finalizing ? 60 : 20) * 60 * 1000);
+    timer.unref();
+    if (finalizing) req.setTimeout(0);
+    else req.setTimeout(60000, () => req.destroy());
+    try {
+      return await run(file);
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      if (req.aborted) throw new BadRequestException('The chunk connection closed before acknowledgement');
+      if ((error as NodeJS.ErrnoException).code !== 'ENOSPC') this.blocked = true;
+      throw this.unavailable();
+    } finally {
+      clearTimeout(timer);
+      req.setTimeout(0);
+      if (active) this.workers.delete(key);
+      done();
+    }
+  }
+
+  async receiveChunk(id: string, start: string, req: UploadRequest) {
+    return this.withChunkWorker(id, req, async current => {
+      if (!['reserved', 'receiving'].includes(current.upload.state)) throw new ConflictException('This upload is closed');
+      const chunks = current.upload.chunks!;
+      const digest = req.get('x-chunk-sha256');
+      if (!digest || !sha256Pattern.test(digest) || !/^(0|[1-9]\d{0,15})$/.test(start)
+        || req.get('content-type') !== 'application/octet-stream' || req.get('content-encoding')) {
+        throw new BadRequestException('An exact offset, SHA-256 and raw uncompressed body are required');
+      }
+      const position = Number(start);
+      if (!Number.isSafeInteger(position) || position > chunks.offset || position >= current.sizeBytes
+        || position % chunks.chunkBytes !== 0) {
+        throw new ConflictException('Chunk offset does not match an accepted boundary');
+      }
+      const length = Math.min(chunks.chunkBytes, current.sizeBytes - position);
+      if (req.get('content-length') !== String(length)) throw new BadRequestException('Incorrect chunk length');
+      const retry = position < chunks.offset;
+      const { file, handle } = await this.openChunkStaging(current);
+      try {
+        const hash = createHash('sha256');
+        let written = 0;
+        for await (const data of req) {
+          const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
+          if (written + buffer.length > length) throw new BadRequestException('Chunk exceeds its declared size');
+          hash.update(buffer);
+          if (!retry) {
+            let cursor = 0;
+            while (cursor < buffer.length) {
+              const { bytesWritten } = await handle.write(buffer, cursor, buffer.length - cursor, position + written + cursor);
+              if (!bytesWritten) throw this.unavailable();
+              cursor += bytesWritten;
+            }
+          }
+          written += buffer.length;
+        }
+        if (written !== length || hash.digest('hex') !== digest) throw new BadRequestException('Chunk size or SHA-256 mismatch');
+        if (retry) {
+          const accepted = createHash('sha256');
+          for await (const data of handle.createReadStream({ autoClose: false, start: position, end: position + length - 1 })) accepted.update(data);
+          if (accepted.digest('hex') !== digest) throw new ConflictException('Accepted chunk has different content');
+          return this.uploadStatus(file);
+        }
+        await handle.sync();
+        await this.checkpoint('chunk-synced', file);
+        return this.users.coordinateStorage(async () => {
+          await this.checkChunkCapacity(file, req);
+          file.upload.chunks!.offset = position + length;
+          return this.uploadStatus(await this.save('portal_files', file));
+        });
+      } finally {
+        await handle.close();
+      }
+    });
+  }
+
+  async completeChunks(id: string, digest: string, req: UploadRequest) {
+    return this.withChunkWorker(id, req, async current => {
+      if (current.upload.state === 'committed' && current.sha256 === digest) {
+        await this.users.coordinateStorage(() => this.deliver(current));
+        return this.uploadStatus(current);
+      }
+      if (!['reserved', 'receiving'].includes(current.upload.state) || current.upload.chunks!.offset !== current.sizeBytes) {
+        throw new ConflictException('The entire upload must be accepted before completion');
+      }
+      let { file, handle } = await this.openChunkStaging(current);
+      try {
+        const info = await handle.stat({ bigint: true });
+        const hash = createHash('sha256');
+        for await (const data of handle.createReadStream({ autoClose: false, start: 0 })) {
+          if (this.stopping) throw this.unavailable();
+          hash.update(data);
+        }
+        const verified = await handle.stat({ bigint: true });
+        if (hash.digest('hex') !== digest) throw new BadRequestException('Completed file SHA-256 does not match');
+        if (info.size !== verified.size || info.mtimeNs !== verified.mtimeNs || info.ctimeNs !== verified.ctimeNs) throw this.unavailable();
+        file.mimeType = await validateUploadContent(handle, file.sizeBytes, file.originalFilename);
+        file.sha256 = digest;
+      } finally {
+        await handle.close();
+      }
+      return this.users.coordinateStorage(async () => {
+        const actor = await this.checkChunkCapacity(file, req);
+        file.upload.state = 'prepared';
+        file = await this.save('portal_files', file);
+        try {
+          file = await this.publishPrepared(file, actor, req);
+          await this.deliver(file);
+          return this.uploadStatus(file);
+        } catch (error) {
+          this.blocked = true;
+          throw error;
+        }
+      });
+    }, true);
+  }
+
+  async cancelChunks(id: string, req: UploadRequest) {
+    return this.users.coordinateStorage(async () => {
+      const file = await this.ownedChunkUpload(id, req);
+      await this.account(req.session.user.id, req.session.user.sessionVersion ?? 0);
+      if (this.workers.has(file.uploadedByUserId + '\0' + id) || file.upload.state === 'committed') {
+        throw new ConflictException('Pause the transfer before cancelling; completed files cannot be cancelled');
+      }
+      if (file.upload.state !== 'aborted') await this.cleanup(file);
+      return { id, state: 'aborted' };
+    });
+  }
+
+  private async recoverChunks(file: ManagedFile) {
+    if (file.upload.state === 'reserved') return;
+    if (file.upload.state === 'prepared') {
+      const source = join(this.root!, 'staging', file.storedFilename);
+      const target = join(this.root!, 'objects', file.storedFilename);
+      const stat = (path: string) => fs.lstat(path, { bigint: true }).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return undefined;
+      });
+      const staging = await stat(source), object = await stat(target);
+      const names = [staging, object].filter(info => info !== undefined);
+      if (!names.length || names.some(info => !this.matchesIdentity(file, info)
+        || info.nlink !== BigInt(names.length) || info.size !== BigInt(file.sizeBytes))) throw this.unavailable();
+      if (object) {
+        if (!staging) {
+          await fs.link(target, source);
+          await this.syncDirectory(join(this.root!, 'staging'));
+        }
+        await fs.unlink(target);
+        await this.syncDirectory(join(this.root!, 'objects'));
+      }
+      file.upload.state = 'receiving';
+      file = await this.save('portal_files', file);
+    }
+    const { handle } = await this.openChunkStaging(file);
+    await handle.close();
+  }
+
+  private async publishPrepared(file: ManagedFile, actor: any, req: UploadRequest) {
+    const source = join(this.root!, 'staging', file.storedFilename), target = join(this.root!, 'objects', file.storedFilename), info = await fs.lstat(source, { bigint: true });
+    if (!this.matchesIdentity(file, info) || info.nlink !== 1n || info.size !== BigInt(file.sizeBytes))
+      throw this.unavailable();
+    await fs.link(source, target);
+    await this.syncDirectory(join(this.root!, 'objects'));
+    await this.checkpoint('linked', file);
+    await fs.unlink(source);
+    await this.syncDirectory(join(this.root!, 'staging'));
+    await this.checkpoint('promoted', file);
+    const final = await fs.lstat(target, { bigint: true });
+    if (final.ino !== info.ino || final.dev !== info.dev || final.nlink !== 1n)
+      throw this.unavailable();
+    file.upload.state = 'committed';
+    file.updatedAt = new Date().toISOString();
+    this.event(file, 'file.uploaded', actor, req, { sizeBytes: file.sizeBytes, sha256: file.sha256 });
+    file = await this.save('portal_files', file);
+    await this.checkpoint('committed', file);
+    const verified = await this.document('portal_files', file._id);
+    this.valid(verified);
+    if (verified.upload.state !== 'committed' || verified.sha256 !== file.sha256)
+      throw this.unavailable();
+    return file;
+  }
+
   private event(file: ManagedFile, event: string, actor: any, req: any, details: any) { file.upload.auditOutbox.push({ _id: 'upload-event-' + randomUUID(), type: 'audit', event, userId: actor._id, username: actor.username, ip: req.ip, createdAt: new Date().toISOString(), details: { fileId: file._id, ownerId: file.uploadedByUserId, ...details } }); }
   private async deliver(file: ManagedFile) {
     if (!file.upload.auditOutbox.length)
@@ -763,6 +1038,8 @@ export class ManagedStorage implements OnModuleDestroy {
           }
           await this.deliver(file);
         }
+        else if (file.upload.chunks && ['reserved', 'receiving', 'prepared'].includes(file.upload.state))
+          await this.recoverChunks(file);
         else if (file.upload.state !== 'aborted')
           await this.cleanup(file);
       }

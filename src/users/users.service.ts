@@ -282,20 +282,21 @@ export class UsersService {
     });
   }
 
-  async updateUserQuota(userId: string, value: string, actingAdminId: string, context: AccountRequestContext = {}) {
+  async updateUserQuota(userId: string, value: string, actingAdminId: string, context: AccountRequestContext = {}, field: 'storageQuotaOverride' | 'maxFileSizeOverride' = 'storageQuotaOverride') {
     return this.exclusive(async () => {
       const actor = await this.requireAdministrator(actingAdminId), user = await this.findById(userId);
       if (!user) throw new NotFoundException('User not found');
       let previous: StorageLimit | null;
-      try { previous = user.storageQuotaOverride == null ? null : validateStorageLimit(user.storageQuotaOverride); }
+      try { previous = user[field] == null ? null : validateStorageLimit(user[field]); }
       catch { throw new ServiceUnavailableException('Existing user quota policy is invalid; no replacement default or update was applied.'); }
       const next = value === 'inherit' ? null : parseStorageLimit(value);
+      if (field === 'maxFileSizeOverride' && next?.mode === 'not-configured') throw new BadRequestException('Use inherit, unlimited, or a numeric maximum in GB');
       if (JSON.stringify(previous) === JSON.stringify(next)) return;
       // Explicit null means removal/inheritance. saveUser merges retained fields;
       // deleting a property from a partial document would leave the old override.
-      try { await this.couchDbService.saveUser({ ...user, storageQuotaOverride: next, updatedAt: new Date().toISOString() }); }
+      try { await this.couchDbService.saveUser({ ...user, [field]: next, updatedAt: new Date().toISOString() }); }
       catch { throw new ServiceUnavailableException('Unable to save the user quota. Check storage availability and persisted state before retrying.'); }
-      try { await this.couchDbService.logAudit('user.quota_changed', { targetUserId: user._id, targetUsername: user.username, previous, next,
+      try { await this.couchDbService.logAudit(field === 'storageQuotaOverride' ? 'user.quota_changed' : 'user.max_file_size_changed', { targetUserId: user._id, targetUsername: user.username, previous, next,
         previousStatus: previous ? storageLabel(previous) : 'Inherited default', newStatus: next ? storageLabel(next) : 'Inherited default', userAgent: context.userAgent?.slice(0, 256) }, actor._id, actor.username, context.ip); }
       catch {
         this.logger.error('User quota saved but quota audit persistence failed');

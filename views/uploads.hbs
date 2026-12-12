@@ -1,18 +1,21 @@
 <h1>Upload a file</h1>
 <p>New uploads default to All members: every active, approved Portal account can discover and download them after login. Choose Selected members or Private for restricted access. Microsoft Office files, including macro-enabled documents, remain untrusted.</p>
-<p>Files are not scanned by Portal before download. Scheduled Synology antivirus scanning may occur later.</p>
+<p>Portal marks uploads as not scanned. Synology Antivirus Essential does not scan files larger than 2,048 MB. Treat all downloads as untrusted.</p>
 <p>Portal never runs uploaded Python, bytecode, Blender scripts, macros or embedded code. SVG and XAML are downloads only; there are no previews or conversions.</p>
 <p>ZIP archives are not extracted or recompressed by Portal. Encrypted archives are rejected. Archive structure checks do not establish content safety; scheduled scanning may be less effective for archived content.</p>
 <p>RHL files are temporary Rhino lock records, not model files. Use a project ZIP to include model dependencies that are not individually supported.</p>
 <p>Supported extensions: {{extensions}}.</p>
-<form id="upload-form" method="POST" action="/uploads/intents">
+<form id="upload-form" data-owner="{{ownerId}}" method="POST" action="/uploads/intents">
   <input type="hidden" name="_csrf" value="{{csrfToken}}" />
   <label>File<input type="file" name="file" required /></label>
   <label>Title<input name="title" maxlength="200" required /></label>
   <label>Description<textarea name="description" maxlength="2000"></textarea></label>
   <label>Visibility<select name="visibility"><option value="all-members" selected>All members</option><option value="selected-members">Selected members</option><option value="private">Private</option></select></label>
   <p>Selected members starts with you only. After upload, use Manage sharing to choose approved recipients. Private is owner-only. Files are never accessible anonymously.</p>
-  <button type="submit">Upload file</button>
+  <label><input type="checkbox" name="resumable" /> Use resumable upload (automatic at 1 GB)</label>
+  <button type="submit">Upload or resume</button>
+  <button type="button" id="upload-pause">Pause after current chunk</button>
+  <button type="button" id="upload-cancel">Cancel resumable upload</button>
 </form>
 <p id="upload-status" role="status" aria-live="polite"></p>
 <noscript>Uploading requires JavaScript. Existing downloads remain available.</noscript>

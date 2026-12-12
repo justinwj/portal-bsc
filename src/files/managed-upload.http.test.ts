@@ -91,6 +91,61 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
   async function navigation(path:string,cookie='',accept='text/html'){
     return fetch(url+path,{headers:{cookie,Accept:accept},redirect:'manual'});
   }
+
+
+  it('7J applies an individual maximum in decimal GB and reads 200 GB as exact bytes', async () => {
+    await confirm();
+    store.settings.defaultUserQuota = { mode: 'limited', bytes: '250000000000' };
+    store.settings.globalStorageQuota = { mode: 'limited', bytes: '300000000000' };
+    mock.method(filesystem, 'statfs', async () => ({ bavail: 700000000000n, bsize: 1n }));
+    const admin = await actor('admin');
+    const owner = await actor();
+    const override = await admin.client.request('/admin/settings/users/owner/file-limit',
+      { quotaGb: '200.000000001' }, 'POST', admin.csrf);
+    assert.equal(override.status, 303, override.body);
+    const reserve = (sizeBytes: string) => owner.client.request('/uploads/intents', {
+      originalFilename: 'large.txt', title: 'Large', description: '', sizeBytes, idempotencyKey: randomUUID(), protocol: 'chunks-v1',
+    }, 'POST', owner.csrf);
+    assert.equal((await reserve('200000000002')).status, 413);
+    const accepted = await reserve('200000000001');
+    assert.equal(accepted.status, 201, accepted.body);
+    const { id } = JSON.parse(accepted.body);
+    assert.equal(store.files.get(id).upload.reservedBytes, '200000000001');
+    assert.equal((await owner.client.request('/uploads/' + id, undefined, 'DELETE', owner.csrf)).status, 200);
+    assert.equal(store.files.get(id).upload.state, 'aborted');
+  });
+  it('7J resumes verified chunks across logins and rejects unfinished and tampered uploads', async () => {
+    await confirm();
+    const owner = await actor();
+    const data = Buffer.from('chunked fixture');
+    const sha256 = createHash('sha256').update(data).digest('hex');
+    const response = await owner.client.request('/uploads/intents', {
+      originalFilename: 'resumable.txt', title: 'Resumable', description: '', sizeBytes: String(data.length),
+      idempotencyKey: randomUUID(), protocol: 'chunks-v1',
+    }, 'POST', owner.csrf);
+    assert.equal(response.status, 201, response.body);
+    const { id, offset, chunkBytes } = JSON.parse(response.body);
+    assert.equal(offset, 0);
+    assert.equal(chunkBytes, 32 * 1024 * 1024);
+    const member = await actor('member');
+    assert.equal((await member.client.request('/files/' + id)).status, 404);
+    const chunk = async (a: typeof owner, start: number, hash: string) =>
+      fetch(url + '/uploads/' + id + '/chunks/' + start, { method: 'PUT',
+        headers: { cookie: a.client.cookie, 'x-csrf-token': a.csrf, 'content-type': 'application/octet-stream', 'x-chunk-sha256': hash },
+        body: new Uint8Array(data) });
+    assert.equal((await chunk(member, 0, sha256)).status, 404);
+    assert.equal((await chunk(owner, 1, sha256)).status, 409);
+    assert.equal((await chunk(owner, 0, '0'.repeat(64))).status, 400);
+    const renewed = await actor();
+    const accepted = await chunk(renewed, 0, sha256);
+    assert.equal(accepted.status, 200, await accepted.clone().text());
+    assert.equal((await accepted.json()).offset, data.length);
+    assert.equal((await chunk(owner, 0, sha256)).status, 200);
+    assert.equal((await renewed.client.request('/uploads/' + id + '/complete', { sha256: '0'.repeat(64) }, 'POST', renewed.csrf)).status, 400);
+    const finished = await renewed.client.request('/uploads/' + id + '/complete', { sha256 }, 'POST', renewed.csrf);
+    assert.equal(finished.status, 200, finished.body);
+    assert.equal((await member.client.request('/download/' + id)).body, data.toString());
+  });
   it('7I policy: persisted confirmation stays checked after submit, refresh and a new administrator session',async()=>{
     await confirm();const snapshot=structuredClone(store.settings);
     for(const a of [await actor('admin'),await actor('admin')]){

@@ -31,8 +31,18 @@ async function bootstrap() {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(helmet.default());
+  const chunkWrite = (req: import('express').Request) => req.method === 'PUT'
+    && /^\/uploads\/upload-[a-f0-9]{64}\/chunks\/(0|[1-9]\d{0,15})$/.test(req.path);
+  app.use(rateLimit.default({
+    windowMs: 60 * 1000,
+    limit: 120,
+    skip: req => !chunkWrite(req),
+    standardHeaders: true,
+    legacyHeaders: false,
+  }));
   app.use(
     rateLimit.default({
+      skip: chunkWrite,
       windowMs: 15 * 60 * 1000,
       max: 100,
       standardHeaders: true,

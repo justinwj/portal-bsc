@@ -1,6 +1,6 @@
 import { FileHandle } from 'node:fs/promises';
 import { inspectArchive } from './archive-validation';
-export const projectExtensions = '3dm 3dmbak blend fbx 3ds 3mf glb gltf obj stl skp dwg dxf dae sat igs stp step x_t usd usda usdc usdz py pyc rhl mp4 mp3 zip ai amf x emf kmz gts lwo ply pov raw rib svg slc vda wrl vrml wmf x3dv xaml csv'.split(' ');
+export const projectExtensions = '3dm 3dmbak blend fbx 3ds 3mf glb gltf obj stl skp dwg dxf dae sat igs stp step x_t usd usda usdc usdz py pyc rhl mp4 mp3 zip ai amf x emf kmz gts lwo ply pov raw rib svg slc vda wrl vrml wmf x3dv xaml csv las laz'.split(' ');
 async function read(h: FileHandle, n: number, p: number) {
     const b = Buffer.alloc(n);
     let done = 0;
@@ -78,6 +78,47 @@ async function mp3(h: FileHandle, size: number, head: Buffer) {
     if (p + length > size)
         throw Error('Truncated MPEG frame');
 }
+
+async function pointCloud(h: FileHandle, size: number, compressed: boolean) {
+    if (size < 227) throw Error('Truncated LAS header');
+    const basic = await read(h, 227, 0);
+    const version = basic[25], headerSize = basic.readUInt16LE(94);
+    const offset = basic.readUInt32LE(96), records = basic.readUInt32LE(100);
+    const format = basic[104] & 0x3f, recordLength = basic.readUInt16LE(105);
+    const minimumSizes = [20, 28, 26, 34, 57, 63, 30, 36, 38, 59, 67];
+    const maxFormat = [0, 1, 3, 5, 10][version];
+    const minimumHeader = version === 4 ? 375 : version === 3 ? 235 : 227;
+    if (basic.toString('ascii', 0, 4) !== 'LASF' || basic[24] !== 1 || maxFormat === undefined
+        || format > maxFormat || (basic[104] & 0xc0) !== (compressed ? 0x80 : 0)
+        || recordLength < minimumSizes[format] || headerSize < minimumHeader || offset < headerSize || offset > size
+        || records > 10000 || records * 54 > offset - headerSize) throw Error('Invalid LAS header');
+    const count = version === 4 ? (await read(h, 8, 247)).readBigUInt64LE() : BigInt(basic.readUInt32LE(107));
+    let position = headerSize, hasLaszip = false;
+    for (let i = 0; i < records; i++) {
+        if (position + 54 > offset) throw Error('Truncated LAS variable record');
+        const field = await read(h, 54, position);
+        const length = field.readUInt16LE(20);
+        position += 54;
+        if (position + length > offset) throw Error('Invalid LAS variable record length');
+        if (field.toString('ascii', 2, 18).replace(/\0+$/, '') === 'laszip encoded' && field.readUInt16LE(18) === 22204) {
+            if (!compressed || hasLaszip || length < 40) throw Error('Invalid LASzip configuration');
+            const header = await read(h, 34, position);
+            const items = header.readUInt16LE(32);
+            if (![1, 2, 3].includes(header.readUInt16LE(0)) || header.readUInt16LE(2) !== 0
+                || !items || length !== 34 + items * 6) throw Error('Unsupported LASzip configuration');
+            const fields = await read(h, items * 6, position + 34);
+            let pointBytes = 0;
+            for (let item = 0; item < items; item++) pointBytes += fields.readUInt16LE(item * 6 + 2);
+            if (pointBytes !== recordLength) throw Error('Inconsistent LASzip record length');
+            hasLaszip = true;
+        }
+        position += length;
+    }
+    if (compressed ? !hasLaszip || (count > 0n && offset === size) : count * BigInt(recordLength) > BigInt(size - offset)) {
+        throw Error('Missing or truncated LAS point data');
+    }
+}
+
 export async function validateProject(h: FileHandle, size: number, ext: string, head: Buffer) {
     const ascii = head.toString('latin1'), hex = head.toString('hex'), starts = (s: string) => ascii.startsWith(s), check = (ok: boolean) => {
         if (!ok)
@@ -85,6 +126,7 @@ export async function validateProject(h: FileHandle, size: number, ext: string, 
     };
     // A negative executable check is not a claim that other content is safe.
     check(!starts('MZ') && !hex.startsWith('7f454c46'));
+    if (ext === 'las' || ext === 'laz') return pointCloud(h, size, ext === 'laz');
     if (['zip', '3mf', 'kmz', 'usdz'].includes(ext)) {
         const entries = await inspectArchive(h, size), files = entries.filter(e => !e.directory);
         if (ext === '3mf')

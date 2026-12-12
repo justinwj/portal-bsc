@@ -6,7 +6,7 @@ function browser(fetch) {
   let submit, sequence = 0;
   const status = { textContent: '' }, button = { disabled: false }, navigations = [];
   const form = { elements: { file: { files: [{ name: 'a.txt', size: 3, lastModified: 1 }] }, title: { value: 'Title' }, description: { value: '' }, visibility: {value:'all-members'}, _csrf: { value: 'csrf' } }, querySelector: () => button, addEventListener: (_event, handler) => { submit = handler; } };
-  vm.runInNewContext(readFileSync('public/js/uploads.js', 'utf8'), { document: { getElementById: id => id === 'upload-form' ? form : status }, crypto: { randomUUID: () => `key-${++sequence}` }, fetch, location: { assign: url => navigations.push(url) }, Error });
+  vm.runInNewContext(readFileSync('public/js/uploads.js', 'utf8'), { document: { getElementById: id => id === 'upload-form' ? form : id === 'upload-status' ? status : null }, crypto: { randomUUID: () => `key-${++sequence}` }, fetch, location: { assign: url => navigations.push(url) }, Error });
   return { submit: () => submit({ preventDefault() {} }), form, status, navigations };
 }
 const response = body => ({ ok: true, status: 200, json: async () => body });

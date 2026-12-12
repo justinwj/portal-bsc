@@ -43,6 +43,12 @@
       <label>Quota override (GB) for {{username}}<input name="quotaGb" value="{{input}}" maxlength="64" required /></label>
       <button type="submit">Save quota for {{username}}</button>
     </form>
+    <form method="POST" action="/admin/settings/users/{{id}}/file-limit">
+      <input type="hidden" name="_csrf" value="{{../csrfToken}}" />
+      <label>Maximum file size override for {{username}}<input name="quotaGb" value="{{maxFileInput}}" maxlength="64" required /></label>
+      <p>Enter inherit, unlimited, or a decimal GB value. Storage quotas and available disk space still apply.</p>
+      <button type="submit">Save file size limit</button>
+    </form>
   </article>
   {{/each}}
 </section>

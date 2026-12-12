@@ -1,4 +1,4 @@
-import { ArrayMaxSize, ArrayUnique, IsArray, IsIn, IsOptional, IsString, IsUUID, MaxLength, MinLength, ValidateIf } from 'class-validator';
+import { ArrayMaxSize, ArrayUnique, IsArray, IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength, MinLength, ValidateIf } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { managedVisibilities, ManagedVisibility } from '../common/file-visibility';
 export class UploadIntentDto {
@@ -21,6 +21,14 @@ export class UploadIntentDto {
   @ValidateIf((_object, value) => value !== undefined)
   @IsIn(managedVisibilities)
   visibility?: ManagedVisibility;
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsIn(['chunks-v1'])
+  protocol?: 'chunks-v1';
+}
+export class CompleteUploadDto {
+  @IsString()
+  @Matches(/^[a-f0-9]{64}$/)
+  sha256: string;
 }
 export class UploadPolicyDto {
   @IsString()

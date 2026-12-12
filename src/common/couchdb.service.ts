@@ -20,6 +20,7 @@ export interface UserRecord {
   deletionRequests?: { id: string; status: 'pending' | 'approved' | 'rejected'; requestedAt: string; decidedAt?: string; decidedBy?: string }[];
   closedAt?: string;
   storageQuotaOverride?: StorageLimit | null;
+  maxFileSizeOverride?: StorageLimit | null;
   createdAt: string;
   updatedAt: string;
 }

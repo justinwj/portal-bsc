@@ -54,7 +54,7 @@ it('rejects unsafe members, collisions, links, truncated and inconsistent ZIP st
  const badCrc=zip();badCrc.writeUInt32LE(123,14);
  for(const data of [linked,wrong,badCrc,zip().subarray(0,-1),Buffer.from('PK\x03\x04broken')])await assert.rejects(validate('zip',data),/content does not match/);
 });
-it('rejects ZIP metadata over budget, ZIP64 and malformed extra fields',async()=>{
+it('rejects ZIP metadata over budget, a missing ZIP64 locator, and malformed extra fields',async()=>{
  const count=zip();count.writeUInt16LE(10001,count.length-12);count.writeUInt16LE(10001,count.length-14);
  const zip64=zip();zip64.writeUInt32LE(0xffffffff,zip64.length-6);
  const wrongExtra=zip();wrongExtra.writeUInt16LE(65535,28);
@@ -65,4 +65,38 @@ it('keeps Office family checks intact and rejects generic ZIP renamed to an Offi
 });
 it('does not interpret CSV formulas, Python, SVG, XAML or Rhino lock records as safe executable content',async()=>{
  for(const [ext,data]of [['csv','=HYPERLINK("untrusted")\n'],['py','raise Exception("never execute")\n'],['rhl',''],['svg','<svg onload="untrusted()"/>'],['xaml','<ResourceDictionary/>']] as const)assert.equal(await validate(ext,Buffer.from(data)),'application/octet-stream');
+});
+
+it('accepts a bounded single-volume ZIP64 directory and rejects a false locator', async () => {
+ const ordinary=zip(), eocd=ordinary.subarray(ordinary.length-22);
+ const end=Buffer.alloc(56), locator=Buffer.alloc(20), classic=Buffer.from(eocd);
+ const start=ordinary.length-22;
+ end.writeUInt32LE(0x06064b50,0); end.writeBigUInt64LE(44n,4);
+ end.writeUInt16LE(45,12); end.writeUInt16LE(45,14);
+ end.writeBigUInt64LE(BigInt(eocd.readUInt16LE(8)),24);
+ end.writeBigUInt64LE(BigInt(eocd.readUInt16LE(10)),32);
+ end.writeBigUInt64LE(BigInt(eocd.readUInt32LE(12)),40);
+ end.writeBigUInt64LE(BigInt(eocd.readUInt32LE(16)),48);
+ locator.writeUInt32LE(0x07064b50,0); locator.writeBigUInt64LE(BigInt(start),8); locator.writeUInt32LE(1,16);
+ classic.writeUInt16LE(0xffff,8); classic.writeUInt16LE(0xffff,10);
+ classic.writeUInt32LE(0xffffffff,12); classic.writeUInt32LE(0xffffffff,16);
+ await validate('zip',Buffer.concat([ordinary.subarray(0,start),end,locator,classic]));
+ locator.writeBigUInt64LE(9007199254740993n,8);
+ await assert.rejects(validate('zip',Buffer.concat([ordinary.subarray(0,start),end,locator,classic])),/content does not match/);
+});
+
+it('validates LAS point bounds and identifiable LASzip metadata without decoding points', async () => {
+ const header=Buffer.alloc(227);
+ header.write('LASF'); header[24]=1; header[25]=2; header.writeUInt16LE(227,94);
+ header.writeUInt32LE(227,96); header.writeUInt16LE(20,105); header.writeUInt32LE(1,107);
+ await validate('las',Buffer.concat([header,Buffer.alloc(20)]));
+ await assert.rejects(validate('las',header),/content does not match/);
+ const vlr=Buffer.alloc(54+40);
+ vlr.write('laszip encoded',2); vlr.writeUInt16LE(22204,18); vlr.writeUInt16LE(40,20);
+ vlr.writeUInt16LE(2,54); vlr[58]=3; vlr.writeUInt16LE(1,86);
+ vlr.writeUInt16LE(6,88); vlr.writeUInt16LE(20,90); vlr.writeUInt16LE(2,92);
+ const laz=Buffer.from(header);
+ laz[104]=128; laz.writeUInt32LE(1,100); laz.writeUInt32LE(227+vlr.length,96);
+ await validate('laz',Buffer.concat([laz,vlr,Buffer.alloc(8)]));
+ await assert.rejects(validate('laz',Buffer.concat([laz,Buffer.alloc(vlr.length+8)])),/content does not match/);
 });

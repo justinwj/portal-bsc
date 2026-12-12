@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, stat, watch } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, readFile, readdir, rm, writeFile, stat, watch } from 'node:fs/promises';
 import { createServer, request as forwardRequest } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -48,6 +48,42 @@ describe('persistent managed uploads using real CouchDB and Redis',{concurrency:
       for(const [id,original]of originalFixed){const current=await doc('portal_users',id);if(original)await db.use('portal_users').insert({...original,_rev:current?._rev});else if(current)await db.use('portal_users').destroy(id,current._rev);}
       if(originalPolicy)await replacePolicy(originalPolicy);else{const current=await doc('portal_users','portal-settings');if(current)await db.use('portal_users').destroy(current._id,current._rev);}}
     if(directory)await rm(directory,{recursive:true,force:true});
+  });
+
+  it('7J retains a durable chunk prefix and removes only an unacknowledged tail across a real restart', async () => {
+    const owner = await actor();
+    const first = Buffer.alloc(32 * 1024 * 1024, 'a'), last = Buffer.from('end');
+    const send = (a: typeof owner, path: string, method: string, body: Buffer | object, type: string, hash?: string) =>
+      fetch(app.url + path, { method, headers: { cookie: a.client.cookie, 'x-forwarded-proto': 'https',
+        'x-csrf-token': a.csrf, 'content-type': type, ...(hash ? { 'x-chunk-sha256': hash } : {}) },
+        body: Buffer.isBuffer(body) ? new Uint8Array(body) : JSON.stringify(body) });
+    const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+    const reservation = await send(owner, '/uploads/intents', 'POST', {
+      originalFilename: 'real-resume.txt', title: 'Resumed upload', description: '', protocol: 'chunks-v1',
+      visibility: 'private', sizeBytes: String(first.length + last.length), idempotencyKey: randomUUID(),
+    }, 'application/json');
+    assert.equal(reservation.status, 201, await reservation.clone().text());
+    const { id } = await reservation.json() as { id: string };
+    ids.add(id);
+    const chunk = (a: typeof owner, offset: number, body: Buffer) =>
+      send(a, '/uploads/' + id + '/chunks/' + offset, 'PUT', body, 'application/octet-stream', sha(body));
+    assert.equal((await chunk(owner, 0, first)).status, 200);
+    const journal = await doc('portal_files', id);
+    await app.close();
+    await appendFile(join(root, 'staging', journal.storedFilename), 'bad');
+    await start();
+    assert.deepEqual(await doc('portal_files', id), journal);
+    assert.equal((await stat(join(root, 'staging', journal.storedFilename))).size, first.length);
+    const fresh = await actor(), other = await actor(name + '-member');
+    assert.equal((await chunk(other, first.length, last)).status, 404);
+    assert.equal((await chunk(fresh, first.length, last)).status, 200);
+    const digest = createHash('sha256').update(first).update(last).digest('hex');
+    const completed = await send(fresh, '/uploads/' + id + '/complete', 'POST', { sha256: digest }, 'application/json');
+    assert.equal(completed.status, 200, await completed.text());
+    const verified = await doc('portal_files', id);
+    assert.equal(verified.upload.state, 'committed');
+    assert.equal(verified.sha256, digest);
+    assert.equal((await other.client.request('/download/' + id)).status, 404);
   });
   it('7I persists confirmation, quotas and visible checked state across production app restart and new Redis sessions',async()=>{
     const policy=await doc('portal_users','managed-upload-policy'),quotas=await doc('portal_users','portal-settings');

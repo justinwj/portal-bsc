@@ -1,9 +1,10 @@
-import { Body, Controller, Get, Param, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, NotFoundException, Param, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
 import { Request, Response } from 'express';
+import { dirname, join } from 'node:path';
 import { AuthGuard, BrowserPage } from '../common/guards/auth.guard';
 import { AdminGuard } from '../common/guards/admin.guard';
 import { ManagedStorage } from './managed-storage.service';
-import { SharingDto, UploadIntentDto, UploadPolicyDto } from './upload.dto';
+import { CompleteUploadDto, SharingDto, UploadIntentDto, UploadPolicyDto } from './upload.dto';
 @Controller()
 @UseGuards(AuthGuard)
 export class UploadsController {
@@ -16,7 +17,12 @@ export class UploadsController {
       session?: any;
     },
     @Res()
-    res: Response) { return res.render('uploads', { title: 'Upload a file', user: req.session.user, extensions: this.storage.extensions }); }
+    res: Response) { return res.render('uploads', { title: 'Upload a file', user: req.session.user, extensions: this.storage.extensions, ownerId: req.session.user.id }); }
+  @Get('uploads/hash/:module')
+  hashModule(@Param('module') module: string, @Res() res: Response) {
+    if (!['sha2.js', '_md.js', '_u64.js', 'utils.js'].includes(module)) throw new NotFoundException();
+    return res.type('text/javascript').sendFile(join(dirname(require.resolve('@noble/hashes/sha2.js')), module));
+  }
   @Post('uploads/intents')
   intent(
     @Req()
@@ -33,6 +39,19 @@ export class UploadsController {
     req: Request & {
       session?: any;
     }) { return this.storage.receive(id, req); }
+  @Put('uploads/:id/chunks/:offset')
+  chunk(@Param('id') id: string, @Param('offset') offset: string, @Req() req: Request & { session?: any }) {
+    return this.storage.receiveChunk(id, offset, req);
+  }
+  @Post('uploads/:id/complete')
+  @HttpCode(200)
+  complete(@Param('id') id: string, @Body() dto: CompleteUploadDto, @Req() req: Request & { session?: any }) {
+    return this.storage.completeChunks(id, dto.sha256, req);
+  }
+  @Delete('uploads/:id')
+  cancel(@Param('id') id: string, @Req() req: Request & { session?: any }) {
+    return this.storage.cancelChunks(id, req);
+  }
   @Get('uploads/:id')
   status(
     @Param('id')

@@ -21,7 +21,16 @@ function safeName(name: string) {
     if (!name || name.startsWith('/') || /[:\x00-\x1f\x7f<>"|?*]/.test(name) || parts.some(p => !p || p === '.' || p === '..' || p.trim() !== p || /[. ]$/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p)))
         throw Error('Unsafe ZIP member name');
 }
-function extra(data: Buffer, name: string) {
+const sentinel = 0xffffffff;
+
+function safe64(value: bigint) {
+    if (value > BigInt(Number.MAX_SAFE_INTEGER)) throw Error('ZIP64 value exceeds exact addressing');
+    return Number(value);
+}
+
+function extra(data: Buffer, name: string, values: number[]) {
+    const required = values.filter(value => value === sentinel).length;
+    let zip64: number[] | undefined;
     for (let p = 0; p < data.length;) {
         if (p + 4 > data.length)
             throw Error('Truncated ZIP extra');
@@ -29,8 +38,11 @@ function extra(data: Buffer, name: string) {
         p += 4;
         if (p + n > data.length)
             throw Error('Invalid ZIP extra');
-        if ([1, 0x9901, 0x0017].includes(id))
-            throw Error('ZIP64/encryption requires separate policy');
+        if ([0x9901, 0x0017].includes(id)) throw Error('ZIP encryption is unsupported');
+        if (id === 1) {
+            if (zip64 || !required || n !== required * 8) throw Error('Invalid ZIP64 extra');
+            zip64 = Array.from({ length: required }, (_, index) => safe64(data.readBigUInt64LE(p + index * 8)));
+        }
         if (id === 0x7075) {
             if (n < 5 || data[p] !== 1)
                 throw Error('Invalid Unicode path');
@@ -41,6 +53,9 @@ function extra(data: Buffer, name: string) {
         }
         p += n;
     }
+    if (required && !zip64) throw Error('Missing ZIP64 extra');
+    let cursor = 0;
+    return values.map(value => value === sentinel ? zip64![cursor++] : value);
 }
 // Metadata inspection only: never inflate, extract, create or execute members.
 export async function inspectArchive(h: FileHandle, size: number): Promise<ArchiveEntry[]> {
@@ -55,22 +70,51 @@ export async function inspectArchive(h: FileHandle, size: number): Promise<Archi
         }
     if (end < 0)
         throw Error('Missing ZIP directory');
-    const count = tail.readUInt16LE(end + 10), length = tail.readUInt32LE(end + 12), offset = tail.readUInt32LE(end + 16);
-    if (tail.readUInt16LE(end + 4) || tail.readUInt16LE(end + 6) || tail.readUInt16LE(end + 8) !== count || count > 10000 || length > 8 * 1024 * 1024 || offset + length !== size - tailSize + end)
+    const classicEnd = size - tailSize + end;
+    const diskCount = tail.readUInt16LE(end + 8);
+    let count = tail.readUInt16LE(end + 10), length = tail.readUInt32LE(end + 12);
+    let offset = tail.readUInt32LE(end + 16), directoryEnd = classicEnd;
+    if (tail.readUInt16LE(end + 4) || tail.readUInt16LE(end + 6) || diskCount !== count)
+        throw Error('Split ZIP archives are unsupported');
+    if (classicEnd >= 20) {
+        const locator = await read(h, 20, classicEnd - 20);
+        if (locator.readUInt32LE(0) === 0x07064b50) {
+            const position = safe64(locator.readBigUInt64LE(8));
+            if (locator.readUInt32LE(4) || locator.readUInt32LE(16) !== 1 || position !== classicEnd - 76)
+                throw Error('Invalid or unsupported ZIP64 locator');
+            const record = await read(h, 56, position);
+            if (record.readUInt32LE(0) !== 0x06064b50 || record.readBigUInt64LE(4) !== 44n
+                || record.readUInt32LE(16) || record.readUInt32LE(20) || record.readBigUInt64LE(24) !== record.readBigUInt64LE(32))
+                throw Error('Invalid or unsupported ZIP64 directory record');
+            const extendedCount = safe64(record.readBigUInt64LE(32)), extendedLength = safe64(record.readBigUInt64LE(40));
+            const extendedOffset = safe64(record.readBigUInt64LE(48));
+            if ((count !== 0xffff && count !== extendedCount) || (length !== sentinel && length !== extendedLength)
+                || (offset !== sentinel && offset !== extendedOffset)) throw Error('Conflicting ZIP64 directory');
+            count = extendedCount;
+            length = extendedLength;
+            offset = extendedOffset;
+            directoryEnd = position;
+        }
+    }
+    if (count > 10000 || length > 8 * 1024 * 1024 || offset !== directoryEnd - length)
         throw Error('Unsupported ZIP directory');
     const central = await read(h, length, offset), entries: ArchiveEntry[] = [], keys = new Map<string, boolean>();
-    let at = 0, budget = length;
+    let at = 0, budget = length, expanded = 0n;
     async function bounded(n: number, p: number) { budget += n; if (budget > 16 * 1024 * 1024)
         throw Error('ZIP metadata inspection budget exceeded'); return read(h, n, p); }
     for (let i = 0; i < count; i++) {
         if (at + 46 > central.length || central.readUInt32LE(at) !== 0x02014b50)
             throw Error('Invalid central entry');
-        const flags = central.readUInt16LE(at + 8), method = central.readUInt16LE(at + 10), crc = central.readUInt32LE(at + 16), compressed = central.readUInt32LE(at + 20), uncompressed = central.readUInt32LE(at + 24), n = central.readUInt16LE(at + 28), x = central.readUInt16LE(at + 30), comment = central.readUInt16LE(at + 32), local = central.readUInt32LE(at + 42);
-        if (flags & ~0x080e || ![0, 8].includes(method) || !n || n > 1024 || central.readUInt16LE(at + 34) || [compressed, uncompressed, local].includes(0xffffffff) || at + 46 + n + x + comment > central.length)
+        const flags = central.readUInt16LE(at + 8), method = central.readUInt16LE(at + 10), crc = central.readUInt32LE(at + 16), compressed32 = central.readUInt32LE(at + 20), uncompressed32 = central.readUInt32LE(at + 24), n = central.readUInt16LE(at + 28), x = central.readUInt16LE(at + 30), comment = central.readUInt16LE(at + 32), local32 = central.readUInt32LE(at + 42);
+        if (flags & ~0x080e || ![0, 8].includes(method) || !n || n > 1024 || central.readUInt16LE(at + 34) || at + 46 + n + x + comment > central.length)
             throw Error('Unsupported ZIP entry');
         const raw = central.subarray(at + 46, at + 46 + n), originalName = flags & 0x800 ? new TextDecoder('utf-8', { fatal: true }).decode(raw) : raw.toString('latin1'), name = originalName.replace(/\\/g, '/');
         safeName(name);
-        extra(central.subarray(at + 46 + n, at + 46 + n + x), originalName);
+        const [uncompressed, compressed, local] = extra(
+            central.subarray(at + 46 + n, at + 46 + n + x), originalName, [uncompressed32, compressed32, local32]);
+        expanded += BigInt(uncompressed);
+        if (expanded > 1000000000000n || uncompressed > Math.max(1, compressed) * 1000)
+            throw Error('ZIP expands beyond the allowed size or ratio');
         const mode = (central.readUInt32LE(at + 38) >>> 16) & 0xf000, directory = name.endsWith('/'), key = name.replace(/\/$/, '').normalize('NFC').toLowerCase();
         if (keys.has(key) || ((central.readUInt16LE(at + 4) >>> 8) === 3 && ![0, 0x8000, 0x4000].includes(mode)) || (mode === 0x4000 && !directory) || (directory && uncompressed))
             throw Error('Conflicting or special ZIP member');
@@ -86,20 +130,25 @@ export async function inspectArchive(h: FileHandle, size: number): Promise<Archi
         const fields = await bounded(n + localExtra, local + 30);
         if (!fields.subarray(0, n).equals(raw))
             throw Error('Conflicting ZIP names');
-        extra(fields.subarray(n), originalName);
+        const localSizes = [header.readUInt32LE(22), header.readUInt32LE(18)];
+        const [localUncompressed, localCompressed] = extra(fields.subarray(n), originalName, localSizes);
+        const wide = [...localSizes, uncompressed32, compressed32].includes(sentinel);
         if (method === 0 && compressed !== uncompressed)
             throw Error('Invalid stored member size');
         let memberEnd = data + compressed;
         if (flags & 8) {
-            if (memberEnd + 12 > offset)
-                throw Error('Missing data descriptor');
-            const first = await bounded(4, memberEnd), signed = first.readUInt32LE(0) === 0x08074b50;
-            const d = await bounded(signed ? 16 : 12, memberEnd), start = signed ? 4 : 0;
-            if (d.readUInt32LE(start) !== crc || d.readUInt32LE(start + 4) !== compressed || d.readUInt32LE(start + 8) !== uncompressed)
+            const descriptorSize = wide ? 20 : 12;
+            if (memberEnd + descriptorSize > offset) throw Error('Missing data descriptor');
+            const first = await bounded(4, memberEnd), start = first.readUInt32LE(0) === 0x08074b50 ? 4 : 0;
+            if (memberEnd + descriptorSize + start > offset) throw Error('Truncated ZIP descriptor');
+            const d = await bounded(descriptorSize + start, memberEnd);
+            const descriptorCompressed = wide ? safe64(d.readBigUInt64LE(start + 4)) : d.readUInt32LE(start + 4);
+            const descriptorUncompressed = wide ? safe64(d.readBigUInt64LE(start + 12)) : d.readUInt32LE(start + 8);
+            if (d.readUInt32LE(start) !== crc || descriptorCompressed !== compressed || descriptorUncompressed !== uncompressed)
                 throw Error('Conflicting ZIP descriptor');
             memberEnd += d.length;
         }
-        else if (header.readUInt32LE(14) !== crc || header.readUInt32LE(18) !== compressed || header.readUInt32LE(22) !== uncompressed)
+        else if (header.readUInt32LE(14) !== crc || localCompressed !== compressed || localUncompressed !== uncompressed)
             throw Error('Conflicting ZIP sizes/CRC');
         entries.push({ name, method, compressed, uncompressed, local, data, end: memberEnd, directory });
         at += 46 + n + x + comment;
