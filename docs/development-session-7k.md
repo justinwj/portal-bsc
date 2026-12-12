@@ -73,3 +73,24 @@ Real-file measurements are local Linux container results, with newly generated f
 - `test/fixtures/generated-zip.ts`
 - `test/integration/managed-uploads.test.ts`
 - `views/uploads.hbs`
+
+## Verified source and CI
+
+Final implementation SHA `0b7928e31608293235183d0d9be8d616a77815ab`. This evidence-only update follows that source commit.
+
+The local clean install, 627-test regression, typecheck, production build, dependency consistency, 11 Compose isolation checks and whitespace checks passed. The full npm audit, production-only npm audit, and npm audit inside the production Docker image each found zero known vulnerabilities. No dependency changes were needed. The locally inspected production build was Node.js v22.24.0 on `linux/amd64` with matching source label and image ID `sha256:fbf77824efb1d04c844658b6908a3ff264b1ce59b1d4a1f599b8e1dbacda3d83`.
+
+| Exact implementation CI suite | Passed |
+| --- | ---: |
+| Linux unit, HTTP and tooling | 627 |
+| Real CouchDB and Redis | 101 |
+| Production Docker and Compose persistence | 67 |
+| Windows tooling | 82 |
+| Windows upload, filesystem, sharing and formats | 307 |
+| Docker 24.0.2 Unix transport | 13 |
+| Compose 2.20.1 configuration | 11 |
+| **Total** | **1,208** |
+
+The exact implementation run had zero failures, cancellations and skips. The real-service job passed the standard and resumable ZIP64 upload case, malformed finalization denial, and verified cleanup. Existing ACL, session, storage and Docker isolation tests remained enabled. [Exact implementation CI](https://github.com/justinwj/portal-bsc/actions/runs/48932777360) ? [Real-service log](https://github.com/justinwj/portal-bsc/actions/runs/48932777360/job/150498846935) ? [Docker persistence log](https://github.com/justinwj/portal-bsc/actions/runs/48932777360/job/150498846960)
+
+A further real one-million-entry run with 192-byte paths produced a 460,000,098-byte archive and a 238,000,000-byte central directory. It passed in 2.011 seconds with 315.0 MiB sampled peak RSS, 184 MiB of path slabs, and 4,999 reads covering 506,102,675 physical bytes. Cleanup was verified. This checks path lengths near the configured slab budget on the same constrained Node 22 container setup.
