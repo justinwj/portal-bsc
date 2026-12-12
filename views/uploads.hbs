@@ -2,7 +2,7 @@
 <p>New uploads default to All members: every active, approved Portal account can discover and download them after login. Choose Selected members or Private for restricted access. Microsoft Office files, including macro-enabled documents, remain untrusted.</p>
 <p>Portal marks uploads as not scanned. Synology Antivirus Essential does not scan files larger than 2,048 MB. Treat all downloads as untrusted.</p>
 <p>Portal never runs uploaded Python, bytecode, Blender scripts, macros or embedded code. SVG and XAML are downloads only; there are no previews or conversions.</p>
-<p>ZIP archives are not extracted or recompressed by Portal. Encrypted archives are rejected. Archive structure checks do not establish content safety; scheduled scanning may be less effective for archived content.</p>
+<p>Project ZIP and ZIP64 archives can contain up to 1,000,000 entries within the archive limits. ZIP archives are not extracted or recompressed by Portal. Encrypted archives are rejected. Archive structure checks do not establish content safety; scheduled scanning may be less effective for archived content.</p>
 <p>RHL files are temporary Rhino lock records, not model files. Use a project ZIP to include model dependencies that are not individually supported.</p>
 <p>Supported extensions: {{extensions}}.</p>
 <form id="upload-form" data-owner="{{ownerId}}" method="POST" action="/uploads/intents">

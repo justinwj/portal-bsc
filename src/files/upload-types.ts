@@ -121,11 +121,11 @@ async function heicSignature(handle: FileHandle, size: number) {
   }
   if (!branded || !metadata || !media) throw Error('Missing HEVC image structure');
 }
-export async function validateUploadContent(handle: FileHandle, size: number, name: string): Promise<string> {
+export async function validateUploadContent(handle: FileHandle, size: number, name: string, signal?: AbortSignal): Promise<string> {
   const ext = uploadExtension(name), head = await bytes(handle, Math.min(512, size), 0);
   try {
     if (projectExtensions.includes(ext)) {
-      await validateProject(handle, size, ext, head);
+      await validateProject(handle, size, ext, head, signal);
     }
     else if (zipFamilies[ext]) {
       if (head.readUInt32LE(0) !== 0x04034b50)

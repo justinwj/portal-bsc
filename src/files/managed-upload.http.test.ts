@@ -97,6 +97,64 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
 
 
 
+
+  it('7K shutdown interrupts ZIP inspection and retains the acknowledged resumable reservation', async () => {
+    const { writeGeneratedZip } = await import('../../test/fixtures/generated-zip');
+    const fixture = join(root, 'shutdown-archive.zip');
+    await writeGeneratedZip(fixture, 10_001);
+    const data = await readFile(fixture);
+    const sha256 = createHash('sha256').update(data).digest('hex');
+    await confirm();
+    const owner = await actor();
+    const reservation = await owner.client.request('/uploads/intents', {
+      originalFilename: 'shutdown.zip', title: 'Shutdown fixture', description: '', sizeBytes: String(data.length),
+      idempotencyKey: randomUUID(), protocol: 'chunks-v1',
+    }, 'POST', owner.csrf);
+    assert.equal(reservation.status, 201, reservation.body);
+    const { id } = JSON.parse(reservation.body);
+    const chunk = await fetch(url + '/uploads/' + id + '/chunks/0', {
+      method: 'PUT', headers: { cookie: owner.client.cookie, 'x-csrf-token': owner.csrf,
+        'content-type': 'application/octet-stream', 'x-chunk-sha256': sha256 },
+      body: new Uint8Array(data),
+    });
+    assert.equal(chunk.status, 200);
+    const file = store.files.get(id);
+    const staging = join(root, 'managed', 'staging', file.storedFilename);
+    let entered!: () => void, unblock!: () => void;
+    const inspecting = new Promise<void>(resolve => { entered = resolve; });
+    const blockedRead = new Promise<void>(resolve => { unblock = resolve; });
+    const actualOpen = filesystem.open.bind(filesystem);
+    mock.method(filesystem, 'open', async (path: string, flags: string | number, mode?: number) => {
+      const handle = await actualOpen(path, flags, mode);
+      if (path === staging) {
+        const read = handle.read.bind(handle);
+        mock.method(handle, 'read', async (buffer: Buffer, offset: number, length: number, position: number) => {
+          if (position === data.length - 65_557 && length === 65_557) {
+            entered();
+            await blockedRead;
+          }
+          return read(buffer, offset, length, position);
+        });
+      }
+      return handle;
+    });
+    const completion = owner.client.request('/uploads/' + id + '/complete', { sha256 }, 'POST', owner.csrf)
+      .then(response => response.status, () => 'closed');
+    try {
+      await within(inspecting, 5000, 'ZIP inspection reached its directory read');
+      const stopped = app.get(ManagedStorage).onModuleDestroy();
+      unblock();
+      await within(stopped, 5000, 'Shutdown drained the archive validator');
+      assert.ok([400, 'closed'].includes(await completion));
+      const retained = store.files.get(id);
+      assert.equal(retained.upload.state, 'receiving');
+      assert.equal(retained.upload.chunks.offset, data.length);
+      assert.equal((await stat(staging)).size, data.length);
+      await assert.rejects(stat(join(root, 'managed', 'objects', file.storedFilename)), { code: 'ENOENT' });
+    } finally {
+      unblock();
+    }
+  });
   it('7J keeps resumable reservations charged when disk headroom, quota or owner access changes', async () => {
     await confirm();
     const owner = await actor();

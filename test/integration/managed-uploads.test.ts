@@ -52,6 +52,53 @@ describe('persistent managed uploads using real CouchDB and Redis',{concurrency:
 
 
 
+
+  it('7K stores a large directory as one file across both upload protocols and rejects a corrupt resumable archive', async () => {
+    const { writeGeneratedZip } = await import('../fixtures/generated-zip');
+    const path = join(directory, 'zip-scale-fixture.zip');
+    await writeGeneratedZip(path, 10_001);
+    const data = await readFile(path);
+    const owner = await actor(), reader = await actor(name + '-member');
+    const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+    const oldPath = await upload(owner, data, 'large-standard.zip');
+    const original = await doc('portal_files', oldPath);
+    assert.equal(original.sizeBytes, data.length);
+    assert.equal(original.sha256, digest(data));
+    const send = (url: string, method: string, body: Buffer | object, type: string, sha?: string) =>
+      fetch(app.url + url, { method, headers: { cookie: owner.client.cookie, 'x-forwarded-proto': 'https',
+        'x-csrf-token': owner.csrf, 'content-type': type, ...(sha ? { 'x-chunk-sha256': sha } : {}) },
+        body: Buffer.isBuffer(body) ? new Uint8Array(body) : JSON.stringify(body) });
+    for (const valid of [true, false]) {
+      const bytes = Buffer.from(data);
+      if (!valid) bytes.writeBigUInt64LE(1_000_000n, bytes.length - 98 + 32);
+      const reserved = await send('/uploads/intents', 'POST', {
+        originalFilename: 'large-resumable.zip', title: 'Private ZIP64 fixture', description: '', protocol: 'chunks-v1',
+        visibility: 'private', sizeBytes: String(bytes.length), idempotencyKey: randomUUID(),
+      }, 'application/json');
+      assert.equal(reserved.status, 201, await reserved.clone().text());
+      const { id } = await reserved.json() as { id: string };
+      ids.add(id);
+      const chunk = await send('/uploads/' + id + '/chunks/0', 'PUT', bytes, 'application/octet-stream', digest(bytes));
+      assert.equal(chunk.status, 200, await chunk.text());
+      const final = await send('/uploads/' + id + '/complete', 'POST', { sha256: digest(bytes) }, 'application/json');
+      assert.equal(final.status, valid ? 200 : 400, await final.text());
+      const file = await doc('portal_files', id);
+      assert.equal(file.upload.state, valid ? 'committed' : 'receiving');
+      assert.equal(file.upload.reservedBytes, String(bytes.length));
+      assert.equal((await reader.client.request('/files/' + id)).status, 404);
+      if (valid) {
+        assert.equal(file.sha256, digest(bytes));
+        assert.deepEqual(await readFile(join(root, 'objects', file.storedFilename)), bytes);
+      } else {
+        assert.equal((await owner.client.request('/files/' + id)).status, 404);
+        await assert.rejects(stat(join(root, 'objects', file.storedFilename)), { code: 'ENOENT' });
+        const cancelled = await send('/uploads/' + id, 'DELETE', {}, 'application/json');
+        assert.equal(cancelled.status, 200, await cancelled.text());
+        assert.equal((await doc('portal_files', id)).upload.state, 'aborted');
+        await assert.rejects(stat(join(root, 'staging', file.storedFilename)), { code: 'ENOENT' });
+      }
+    }
+  });
   it('7J restores a recycled object after restart and finishes a durable purge intent', async () => {
     const a = await actor();
     const id = await upload(a);

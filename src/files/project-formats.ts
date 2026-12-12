@@ -1,5 +1,5 @@
 import { FileHandle } from 'node:fs/promises';
-import { inspectArchive } from './archive-validation';
+import { inspectArchive, inspectProjectZip } from './archive-validation';
 export const projectExtensions = '3dm 3dmbak blend fbx 3ds 3mf glb gltf obj stl skp dwg dxf dae sat igs stp step x_t usd usda usdc usdz py pyc rhl mp4 mp3 zip ai amf x emf kmz gts lwo ply pov raw rib svg slc vda wrl vrml wmf x3dv xaml csv las laz'.split(' ');
 async function read(h: FileHandle, n: number, p: number) {
     const b = Buffer.alloc(n);
@@ -119,7 +119,7 @@ async function pointCloud(h: FileHandle, size: number, compressed: boolean) {
     }
 }
 
-export async function validateProject(h: FileHandle, size: number, ext: string, head: Buffer) {
+export async function validateProject(h: FileHandle, size: number, ext: string, head: Buffer, signal?: AbortSignal) {
     const ascii = head.toString('latin1'), hex = head.toString('hex'), starts = (s: string) => ascii.startsWith(s), check = (ok: boolean) => {
         if (!ok)
             throw Error('Unrecognized project format');
@@ -127,7 +127,11 @@ export async function validateProject(h: FileHandle, size: number, ext: string, 
     // A negative executable check is not a claim that other content is safe.
     check(!starts('MZ') && !hex.startsWith('7f454c46'));
     if (ext === 'las' || ext === 'laz') return pointCloud(h, size, ext === 'laz');
-    if (['zip', '3mf', 'kmz', 'usdz'].includes(ext)) {
+    if (ext === 'zip') {
+        await inspectProjectZip(h, size, signal);
+        return;
+    }
+    if (['3mf', 'kmz', 'usdz'].includes(ext)) {
         const entries = await inspectArchive(h, size), files = entries.filter(e => !e.directory);
         if (ext === '3mf')
             check(files.some(e => e.name === '[Content_Types].xml') && files.some(e => /^3D\/.+\.model$/i.test(e.name)));

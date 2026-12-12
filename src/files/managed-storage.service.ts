@@ -538,10 +538,24 @@ export class ManagedStorage implements OnModuleDestroy {
     }
     return this.account(ownerId, version);
   }
+  private async inspectUpload(handle: fs.FileHandle, size: number, name: string, req: UploadRequest, signal: AbortSignal) {
+    const disconnected = new AbortController();
+    const close = () => disconnected.abort();
+    req.res?.once('close', close);
+    try {
+      if (req.res?.destroyed) close();
+      return await validateUploadContent(handle, size, name, AbortSignal.any([signal, disconnected.signal]));
+    } finally {
+      req.res?.off('close', close);
+    }
+  }
+
   async receive(id: string, req: Request & {
     session?: any;
   }) {
     let file: ManagedFile, done!: () => void;
+    const cancelled = new AbortController();
+    const abort = () => { cancelled.abort(); req.destroy(); };
     const finished = new Promise<void>(resolve => { done = resolve; });
     await this.users.coordinateStorage(async () => {
       if (!this.root || this.blocked || this.stopping)
@@ -564,13 +578,13 @@ export class ManagedStorage implements OnModuleDestroy {
         throw new ConflictException('An upload is already active; try again later');
       file.upload.state = 'receiving';
       file = await this.save('portal_files', file);
-      this.workers.set(file.uploadedByUserId + '\0' + id, { abort: () => req.destroy(), done: finished });
+      this.workers.set(file.uploadedByUserId + '\0' + id, { abort, done: finished });
     });
     let handle: fs.FileHandle | undefined;
     const key = file!.uploadedByUserId + '\0' + id;
-    const timer = setTimeout(() => req.destroy(), 3600000);
+    const timer = setTimeout(abort, 3600000);
     timer.unref();
-    req.setTimeout(60000, () => req.destroy());
+    req.setTimeout(60000, abort);
     try {
       await this.checkpoint('receiving', file!);
       const path = join(this.root!, 'staging', file!.storedFilename);
@@ -594,7 +608,7 @@ export class ManagedStorage implements OnModuleDestroy {
       }
       if (length !== file!.sizeBytes)
         throw new BadRequestException('Incomplete file body');
-      file!.mimeType = await validateUploadContent(handle, length, file!.originalFilename);
+      file!.mimeType = await this.inspectUpload(handle, length, file!.originalFilename, req, cancelled.signal);
       file!.sha256 = hash.digest('hex');
       await handle.sync();
       await handle.close();
@@ -881,8 +895,10 @@ export class ManagedStorage implements OnModuleDestroy {
     }
   }
 
-  private async withChunkWorker<T>(id: string, req: UploadRequest, run: (file: ManagedFile) => Promise<T>, finalizing = false) {
+  private async withChunkWorker<T>(id: string, req: UploadRequest, run: (file: ManagedFile, signal: AbortSignal) => Promise<T>, finalizing = false) {
     let done!: () => void, active = false;
+    const cancelled = new AbortController();
+    const abort = () => { cancelled.abort(); req.destroy(); };
     const finished = new Promise<void>(resolve => { done = resolve; });
     const ownerPrefix = req.session.user.id + '\0';
     const key = ownerPrefix + id;
@@ -895,16 +911,16 @@ export class ManagedStorage implements OnModuleDestroy {
         throw new ConflictException('An upload is already active; try again later');
       }
       await this.checkChunkCapacity(current, req);
-      this.workers.set(key, { abort: () => req.destroy(), done: finished });
+      this.workers.set(key, { abort, done: finished });
       active = true;
       return current;
     });
-    const timer = setTimeout(() => req.destroy(), (finalizing ? 60 : 20) * 60 * 1000);
+    const timer = setTimeout(abort, (finalizing ? 60 : 20) * 60 * 1000);
     timer.unref();
     if (finalizing) req.setTimeout(0);
-    else req.setTimeout(60000, () => req.destroy());
+    else req.setTimeout(60000, abort);
     try {
-      return await run(file);
+      return await run(file, cancelled.signal);
     } catch (error) {
       if (error instanceof HttpException) throw error;
       if (req.aborted) throw new BadRequestException('The chunk connection closed before acknowledgement');
@@ -974,7 +990,7 @@ export class ManagedStorage implements OnModuleDestroy {
   }
 
   async completeChunks(id: string, digest: string, req: UploadRequest) {
-    return this.withChunkWorker(id, req, async current => {
+    return this.withChunkWorker(id, req, async (current, signal) => {
       if (current.upload.state === 'committed' && current.sha256 === digest) {
         await this.users.coordinateStorage(() => this.deliver(current));
         return this.uploadStatus(current);
@@ -993,7 +1009,7 @@ export class ManagedStorage implements OnModuleDestroy {
         const verified = await handle.stat({ bigint: true });
         if (hash.digest('hex') !== digest) throw new BadRequestException('Completed file SHA-256 does not match');
         if (info.size !== verified.size || info.mtimeNs !== verified.mtimeNs || info.ctimeNs !== verified.ctimeNs) throw this.unavailable();
-        file.mimeType = await validateUploadContent(handle, file.sizeBytes, file.originalFilename);
+        file.mimeType = await this.inspectUpload(handle, file.sizeBytes, file.originalFilename, req, signal);
         file.sha256 = digest;
       } finally {
         await handle.close();
