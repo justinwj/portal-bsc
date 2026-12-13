@@ -413,6 +413,70 @@ describe('persistent managed uploads using real CouchDB and Redis',{concurrency:
     assert.equal((await ownerActor.client.request(`/files/${id}/sharing`,{_csrf:ownerActor.csrf})).status,303);assert.equal((await recipient.client.request(`/download/${id}`)).status,404);
     const file=await doc('portal_files',id);assert.equal(file.sizeBytes,data.length);assert.equal(file.uploadedByUserId,owner._id);assert.equal(file.sha256,createHash('sha256').update(data).digest('hex'));
   });
+  it('persists sequential Markdown reservations and preserves bytes, quota and sharing after restart', async () => {
+    const author = await actor();
+    const send = (path: string, method: string, body: Buffer | object, type: string, chunkHash?: string) =>
+      fetch(app.url + path, { method, headers: { cookie: author.client.cookie, 'x-forwarded-proto': 'https',
+        'x-csrf-token': author.csrf, 'content-type': type, ...(chunkHash ? { 'x-chunk-sha256': chunkHash } : {}) },
+        body: Buffer.isBuffer(body) ? new Uint8Array(body) : JSON.stringify(body) });
+    const fixtures = [
+      { filename: 'README.md', bytes: Buffer.from('# ??\n\n```html\n<strong>Example</strong>\n```\n') },
+      { filename: 'empty.MD', bytes: Buffer.alloc(0) },
+    ];
+    const completed = [];
+    for (const { filename, bytes } of fixtures) {
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const metadata = { originalFilename: filename, title: filename, description: '', protocol: 'chunks-v1',
+        visibility: 'private', sizeBytes: String(bytes.length), idempotencyKey: randomUUID() };
+      const reserve = () => send('/uploads/intents', 'POST', metadata, 'application/json');
+      const reservation = await reserve();
+      assert.equal(reservation.status, 201, await reservation.clone().text());
+      const { id } = await reservation.json() as { id: string };
+      ids.add(id);
+      const pending = await doc('portal_files', id);
+      assert.equal(pending.upload.state, 'reserved');
+      assert.equal(pending.upload.reservedBytes, String(bytes.length));
+      const retry = await reserve();
+      assert.equal(retry.status, 201, await retry.clone().text());
+      assert.equal((await retry.json() as { id: string }).id, id);
+      assert.equal((await author.client.request('/files/' + id)).status, 404);
+      if (bytes.length) {
+        const chunk = await send('/uploads/' + id + '/chunks/0', 'PUT', bytes, 'application/octet-stream', sha256);
+        assert.equal(chunk.status, 200, await chunk.clone().text());
+        assert.equal((await chunk.json() as { offset: number }).offset, bytes.length);
+      }
+      const final = await send('/uploads/' + id + '/complete', 'POST', { sha256 }, 'application/json');
+      assert.equal(final.status, 200, await final.text());
+      completed.push({ id, filename, bytes, sha256 });
+    }
+    await app.close();
+    await start();
+    const fresh = await actor(), recipient = await actor(name + '-member');
+    for (const { id, filename, bytes, sha256 } of completed) {
+      const file = await doc('portal_files', id);
+      assert.equal(file.upload.state, 'committed');
+      assert.equal(file.accessModel, 'owner-acl-v2');
+      assert.equal(file.originalFilename, filename);
+      assert.equal(file.sizeBytes, bytes.length);
+      assert.equal(file.sha256, sha256);
+      assert.deepEqual(await readFile(join(root, 'objects', file.storedFilename)), bytes);
+      const path = '/download/' + id;
+      assert.equal((await recipient.client.request(path)).status, 404);
+      assert.equal((await fresh.client.request('/files/' + id + '/sharing', {
+        visibility: 'selected-members', recipientIds: member._id, _csrf: fresh.csrf,
+      })).status, 303);
+      const response = await fetch(app.url + path, {
+        headers: { cookie: recipient.client.cookie, 'x-forwarded-proto': 'https' },
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('content-type'), 'text/markdown; charset=utf-8');
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+      assert.equal((await fresh.client.request('/files/' + id + '/sharing', {
+        visibility: 'private', _csrf: fresh.csrf,
+      })).status, 303);
+      assert.equal((await recipient.client.request(path)).status, 404);
+    }
+  });
   it('persists selective grants and revocation without duplicate storage or quota charges',async()=>{
     const a=await actor(),id=await upload(a),other=await actor(name+'-member');assert.equal((await other.client.request(`/download/${id}`)).status,404);
     assert.equal((await a.client.request(`/files/${id}/sharing`,{recipientIds:member._id,_csrf:a.csrf})).status,303);assert.equal((await other.client.request(`/download/${id}`)).body,'abc');const original=await doc('portal_files',id);

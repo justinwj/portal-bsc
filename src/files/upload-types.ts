@@ -15,7 +15,7 @@ for (const ext of ['pptx', 'pptm', 'ppsx', 'ppsm', 'potx', 'potm'])
 for (const ext of ['vsdx', 'vsdm'])
   zipFamilies[ext] = 'visio/document.xml';
 const compound = ['xls', 'xlt', 'doc', 'dot', 'ppt', 'pps', 'pot', 'vsd', 'mpp', 'pub', 'msg'];
-export const uploadExtensions = [...new Set([...Object.keys(zipFamilies), ...compound, 'accdb', 'mdb', 'one', 'onepkg', 'txt', 'pdf', 'jpg', 'jpeg', 'png', 'tif', 'tiff', 'heic', ...projectExtensions])].sort();
+export const uploadExtensions = [...new Set([...Object.keys(zipFamilies), ...compound, 'accdb', 'mdb', 'one', 'onepkg', 'txt', 'md', 'pdf', 'jpg', 'jpeg', 'png', 'tif', 'tiff', 'heic', ...projectExtensions])].sort();
 export function uploadExtension(name: string): string {
   if (typeof name !== 'string' || !name || name.length > 200 || name.trim() !== name
     || Buffer.from(name, 'utf8').toString('utf8') !== name
@@ -184,5 +184,6 @@ export async function validateUploadContent(handle: FileHandle, size: number, na
   catch {
     throw new BadRequestException('File content does not match the supported document format');
   }
+  if (ext === 'md') return 'text/markdown; charset=utf-8';
   return ext === 'txt' ? 'text/plain' : ext === 'pdf' ? 'application/pdf' : ext === 'png' ? 'image/png' : ['jpg', 'jpeg'].includes(ext) ? 'image/jpeg' : 'application/octet-stream';
 }

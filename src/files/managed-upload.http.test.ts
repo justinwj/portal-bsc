@@ -969,6 +969,30 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
     const response=await navigation('/',a.client.cookie);assert.equal(response.status,302);assert.equal(response.headers.get('location'),'/login');
     assert.equal((await a.client.request('/files')).status,401);
   });
+  it('offers Markdown and downloads original single-upload bytes as a private authenticated attachment', async () => {
+    await confirm();
+    const owner = await actor(), member = await actor('member');
+    const bytes = Buffer.from('# Caf?\r\n\r\n<strong>Raw content</strong>\r\n[Guide](https://example.test/guide)\r\n');
+    const id = await upload(owner, bytes, 'README.MD');
+    assert.match((await owner.client.request('/uploads')).body, /Supported extensions: [^<]*\bmd\b/);
+    const path = '/download/' + id;
+    assert.equal((await browser().request(path)).status, 401);
+    assert.equal((await member.client.request(path)).status, 404);
+    const details = await owner.client.request('/files/' + id);
+    assert.equal(details.status, 200);
+    assert.doesNotMatch(details.body, /<strong>Raw content<\/strong>|https:\/\/example\.test\/guide/);
+    const response = await fetch(url + path, { headers: { cookie: owner.client.cookie } });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'text/markdown; charset=utf-8');
+    assert.equal(response.headers.get('content-disposition'), 'attachment; filename="README.MD"');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    const downloaded = Buffer.from(await response.arrayBuffer());
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    assert.deepEqual(downloaded, bytes);
+    assert.equal(createHash('sha256').update(downloaded).digest('hex'), sha256);
+    assert.equal(store.files.get(id).sha256, sha256);
+  });
   it('7I visibility: default new upload is all-member and includes newly approved accounts without ID fanout',async()=>{
     await confirm();const owner=await actor(),member=await actor('member'),admin=await actor('admin'),id=await collaborationUpload(owner);
     const file=store.files.get(id);assert.equal(file.visibility,'all-members');assert.deepEqual(file.sharedWithUserIds,[]);

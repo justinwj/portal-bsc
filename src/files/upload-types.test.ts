@@ -56,6 +56,28 @@ it('rejects ZIP paths, encrypted entries and executable add-ins independently of
   for(const ext of ['exe','dll','xll','com','js','vbs','ps1','ppa','ppam','xla'])assert.throws(()=>uploadExtension('file.'+ext));
 });
 it('retains text, PDF, JPEG and PNG and permits an empty TXT file',async()=>{await validate('empty.txt',Buffer.alloc(0));await validate('text.txt',Buffer.from('hello'));await validate('file.pdf',Buffer.from('%PDF-1.7'));await validate('file.jpg',Buffer.from('ffd8ffe0','hex'));await validate('file.png',Buffer.from('89504e470d0a1a0a','hex'));await assert.rejects(validate('binary.txt',Buffer.from([0,255])));});
+it('admits Markdown filenames case-insensitively without widening the filename policy', () => {
+  assert.equal(uploadExtension('README.md'), 'md');
+  assert.equal(uploadExtension('README.MD'), 'md');
+  assert.throws(() => uploadExtension('README.markdown'), /Unsupported file extension/);
+  for (const name of ['../README.md', 'folder\\README.md', 'NUL.md', 'README.md '])
+    assert.throws(() => uploadExtension(name), /Unsafe original filename/);
+});
+it('validates Markdown as UTF-8 text with its own MIME type', async () => {
+  const lines = ['# ?? ? r?sum? ??', '', '```js', 'console.log("example")', '```',
+    '<strong>Raw HTML</strong>', '[Guide](https://example.test/guide)', ''];
+  assert.equal(await validate('README.md', Buffer.from(lines.join('\n'))), 'text/markdown; charset=utf-8');
+  assert.equal(await validate('README.MD', Buffer.from(lines.join('\r\n'))), 'text/markdown; charset=utf-8');
+  assert.equal(await validate('empty.md', Buffer.alloc(0)), 'text/markdown; charset=utf-8');
+  assert.equal(await validate('empty.txt', Buffer.alloc(0)), 'text/plain');
+});
+it('rejects malformed UTF-8, NUL and existing executable signatures in Markdown and TXT', async () => {
+  const invalid = [Buffer.from([0xff, 0xfe]), Buffer.from([0xe2, 0x82]), Buffer.from('# Header\0'),
+    Buffer.from('MZ executable'), Buffer.from('\x7fELF executable')];
+  for (const ext of ['md', 'txt'])
+    for (const content of invalid)
+      await assert.rejects(validate('document.' + ext, content), /content does not match/);
+});
 it('handles legitimate short filesystem reads without rejecting a valid container',async()=>{
   for(const [name,data]of [['a.xls',compoundDocument()],['a.docm',officePackage('word/document.xml')]] as const){const path=join(directory,randomUUID());await writeFile(path,data);const handle=await open(path,'r');
     try{const partial={read:(buffer:Buffer,offset:number,length:number,position:number)=>handle.read(buffer,offset,Math.min(17,length),position)};assert.equal(await validateUploadContent(partial as any,data.length,name),'application/octet-stream');}finally{await handle.close();}
