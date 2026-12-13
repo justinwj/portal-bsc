@@ -10,7 +10,7 @@ import { PassThrough } from 'node:stream';
 import { within } from '../../test/integration/support';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ValidationPipe } from '@nestjs/common';
+import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import express from 'express';
@@ -58,6 +58,8 @@ class UploadStore {
 }
 describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
   let app:NestExpressApplication,store:UploadStore,root:string,nas:string,url:string;
+  let failDownloadTransport: (() => void) | undefined;
+  let transportFailurePath: string | undefined;
   const original={...process.env},password='UploadPassword123';
   beforeEach(async()=>{
     const temporary=await mkdtemp(join(tmpdir(),'portal-upload-test-'));
@@ -70,6 +72,14 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
     store=new UploadStore();const hash=await bcrypt.hash(password,4);for(const role of ['owner','member','admin'])store.users.set(role,{_id:role,type:'user',username:role,email:`${role}@example.test`,role:role==='admin'?'admin':'member',isActive:true,passwordHash:hash,sessionVersion:0});
     app=await NestFactory.create<NestExpressApplication>({module:AppModule,providers:[{provide:CouchDbService,useValue:store}]},{logger:false,abortOnError:false});
     app.use(session({secret:randomUUID(),resave:false,saveUninitialized:false,cookie:{maxAge:3600000},store:new PortalMemorySessionStore()}));app.use(express.urlencoded({extended:false}));app.use(attachCsrfToken);app.use(csrfMiddleware);configureViews(app);
+    failDownloadTransport = undefined;
+    transportFailurePath = undefined;
+    app.use('/download', (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (req.path === transportFailurePath) {
+        failDownloadTransport = () => res.socket?.destroy(Object.assign(Error('fixture broken pipe'), { code: 'EPIPE' }));
+      }
+      next();
+    });
     app.useGlobalPipes(new ValidationPipe({whitelist:true,forbidNonWhitelisted:true,transform:true}));
     await app.get(FilesService).initializeStorage();await app.listen(0,'127.0.0.1');url=await app.getUrl();
   });
@@ -268,6 +278,239 @@ describe('managed upload admission and streaming HTTP',{concurrency:false},()=>{
     assert.equal(recovered.status, 200, 'Existing Portal downloads restart from byte zero even with Range');
     assert.equal(recovered.headers.get('content-range'), null);
     assert.equal(await recovered.text(), 'abcdef');
+  });
+
+  // Keep the real descriptor and its first buffered read. Holding subsequent reads
+  // gives both ends of the live HTTP response a deterministic interruption point.
+  function holdDownloadSource(id: string) {
+    const service = app.get(FilesService);
+    const open = service.readFileStream.bind(service);
+    type DownloadStream = Awaited<ReturnType<FilesService['readFileStream']>>['stream'];
+    let stream!: DownloadStream;
+    let closed!: () => void;
+    const done = new Promise<void>(resolve => { closed = resolve; });
+    mock.method(service, 'readFileStream', async (file: Parameters<FilesService['readFileStream']>[0]) => {
+      const result = await open(file);
+      if (file._id === id) {
+        stream = result.stream;
+        stream.once('close', closed);
+        mock.method(stream, '_read', () => undefined);
+      }
+      return result;
+    });
+    return { get stream() { return stream; }, done };
+  }
+
+  async function firstDownloadChunk(owner: Awaited<ReturnType<typeof actor>>, id: string) {
+    let request: ReturnType<typeof httpRequest> | undefined;
+    const first = new Promise<{ response: import('node:http').IncomingMessage; bytes: Buffer }>((resolve, reject) => {
+      request = httpRequest(url + '/download/' + id, { headers: { cookie: owner.client.cookie } }, response => {
+        response.on('error', reject);
+        response.once('data', bytes => resolve({ response, bytes }));
+      });
+      request.on('error', reject);
+      request.end();
+    });
+    try {
+      return await within(first, 5000, 'Live download did not start');
+    } catch (error) {
+      request?.destroy();
+      throw error;
+    }
+  }
+
+  for (const disconnect of ['client-close', 'proxy-reset', 'broken-pipe'] as const) {
+    it('7N-R3 permits unrelated uploads after managed download ' + disconnect, async () => {
+      await confirm();
+      const owner = await actor(), member = await actor('member');
+      const note = mock.method(Logger.prototype, 'debug', () => undefined);
+      const bytes = Buffer.alloc(128 * 1024, 65);
+      const interrupted = await upload(owner, bytes, 'interrupted.txt');
+      const other = await upload(member, Buffer.from('healthy'), 'independent.txt');
+      const held = holdDownloadSource(interrupted);
+      if (disconnect === 'broken-pipe') transportFailurePath = '/' + interrupted;
+      let waitForCompleted!: () => void;
+      const audited = new Promise<void>(resolve => { waitForCompleted = resolve; });
+      store.completedDownload = waitForCompleted;
+      const { response, bytes: prefix } = await firstDownloadChunk(owner, interrupted);
+      try {
+        assert.equal(response.statusCode, 200);
+        assert.ok(prefix.length < bytes.length);
+        const independent = member.client.request('/download/' + other);
+        if (disconnect === 'client-close') response.destroy();
+        else if (disconnect === 'proxy-reset') response.socket.resetAndDestroy();
+        else {
+          // Fail the server's response socket at the HTTP boundary, after a real write.
+          assert.ok(failDownloadTransport);
+          failDownloadTransport();
+        }
+        await within(held.done, 5000, 'Disconnected response did not close the source');
+        assert.equal((await independent).body, 'healthy');
+        await within(audited, 5000, 'The independent download was not audited');
+        const next = await intent(member, 3, 'after-disconnect.txt');
+        assert.equal(next.status, 201, next.body);
+        assert.ok(store.audits.some(event => event.event === 'file.download_started' && event.details.fileId === interrupted));
+        assert.deepEqual(store.downloads.map(event => event.fileId), [other]);
+        assert.ok(note.mock.calls.some(call => String(call.arguments[0]).includes('transport_disconnected')));
+      } finally {
+        response.destroy();
+        held.stream.destroy();
+      }
+    });
+  }
+
+  for (const code of ['EIO', 'ECONNRESET', 'premature-close'] as const) {
+    it('7N-R3 blocks storage for managed source failure ' + code, async () => {
+      await confirm();
+      const owner = await actor(), other = await actor('member');
+      const logs = mock.method(Logger.prototype, 'error', () => undefined);
+      const id = await upload(owner, Buffer.alloc(128 * 1024, 65));
+      const held = holdDownloadSource(id);
+      const { response } = await firstDownloadChunk(owner, id);
+      const terminated = new Promise<void>(resolve => response.once('close', resolve));
+      try {
+        held.stream.destroy(code === 'premature-close' ? undefined : Object.assign(Error('private-source-detail'), { code }));
+        await within(terminated, 5000, 'Source failure did not terminate the client response');
+        await within(held.done, 5000, 'Failed source stayed open');
+        assert.equal(response.complete, false);
+        assert.equal(store.downloads.length, 0);
+        assert.equal((await intent(other)).status, 503);
+        assert.equal((await intent(other)).status, 503);
+        const transitions = logs.mock.calls.map(call => String(call.arguments[0])).filter(message => message.includes('managed_storage_blocked'));
+        assert.equal(transitions.length, 1);
+        assert.match(transitions[0], /operation=download reason=source_failure/);
+        assert.doesNotMatch(transitions[0], /private-source-detail|sample\.txt/);
+      } finally {
+        response.destroy();
+        held.stream.destroy();
+      }
+    });
+  }
+
+  it('7N-R3 preserves source I/O failure during a concurrent response cancellation', async () => {
+    await confirm();
+    const owner = await actor(), member = await actor('member');
+    const logs = mock.method(Logger.prototype, 'error', () => undefined);
+    const id = await upload(owner, Buffer.alloc(128 * 1024, 65));
+    const held = holdDownloadSource(id);
+    const { response } = await firstDownloadChunk(owner, id);
+    const close = held.stream._destroy.bind(held.stream);
+    mock.method(held.stream, '_destroy', (error: Error | null, callback: (error?: Error | null) => void) => {
+      close(error, () => callback(Object.assign(Error('fixture pending read failed'), { code: 'EIO' })));
+    });
+    try {
+      response.destroy();
+      await within(held.done, 5000, 'Disconnected source did not settle');
+      assert.equal((await intent(member)).status, 503);
+      assert.match(logs.mock.calls.map(call => String(call.arguments[0])).join('\n'), /operation=download reason=source_failure/);
+      assert.equal(store.downloads.length, 0);
+    } finally {
+      response.destroy();
+      held.stream.destroy();
+    }
+  });
+
+  it('7N-R3 stops a changed payload before sending the final bytes and latches an integrity failure', async () => {
+    await confirm();
+    const owner = await actor();
+    const logs = mock.method(Logger.prototype, 'error', () => undefined);
+    const bytes = Buffer.alloc(128 * 1024, 65);
+    const id = await upload(owner, bytes);
+    const held = holdDownloadSource(id);
+    const { response, bytes: prefix } = await firstDownloadChunk(owner, id);
+    let delivered = prefix.length;
+    response.on('data', chunk => { delivered += chunk.length; });
+    const terminated = new Promise<void>(resolve => response.once('close', resolve));
+    try {
+      // Simulate changed bytes in the second read, after the genuine preflight hash.
+      held.stream.push(Buffer.alloc(bytes.length - held.stream.bytesRead, 66));
+      held.stream.push(null);
+      await within(terminated, 5000, 'Corrupt transfer did not terminate');
+      assert.ok(delivered < bytes.length);
+      assert.equal(response.complete, false);
+      assert.equal(store.downloads.length, 0);
+      assert.equal((await intent(owner)).status, 503);
+      assert.match(logs.mock.calls.map(call => String(call.arguments[0])).join('\n'), /operation=download reason=integrity_mismatch/);
+    } finally {
+      response.destroy();
+      held.stream.destroy();
+    }
+  });
+
+  for (const damage of ['size', 'hard-link', 'identity-swap'] as const) {
+    it('7N-R3 refuses managed downloads with an unexpected ' + damage, async () => {
+      await confirm();
+      const owner = await actor();
+      const id = await upload(owner), path = join(process.env.PORTAL_UPLOADS_DIR!, 'objects', store.files.get(id).storedFilename);
+      const original = join(root, 'original-object');
+      if (damage === 'size') await writeFile(path, 'too long');
+      else if (damage === 'hard-link') await link(path, original);
+      else {
+        const actualOpen = filesystem.open.bind(filesystem);
+        mock.method(filesystem, 'open', async (target: string, flags: number) => {
+          if (target === path) {
+            await filesystem.rename(path, original);
+            await writeFile(path, 'abc');
+          }
+          return actualOpen(target, flags);
+        });
+      }
+      const r = await owner.client.request('/download/' + id);
+      assert.equal(r.status, damage === 'identity-swap' ? 404 : 500);
+      assert.doesNotMatch(r.body, /original-object|portal-upload-test/);
+      assert.equal(store.downloads.length, 0);
+      assert.equal((await intent(owner)).status, 503);
+    });
+  }
+
+  it('7N-R3 refuses admission after an uncertain reservation write until recovery', async () => {
+    await confirm();
+    const owner = await actor();
+    const logs = mock.method(Logger.prototype, 'error', () => undefined);
+    store.afterWrite = (database, document) => {
+      if (database === 'portal_files' && document.upload.state === 'reserved') throw Error('private-write-ack');
+    };
+    const rejected = await intent(owner);
+    assert.equal(rejected.status, 503);
+    assert.doesNotMatch(rejected.body, /private-write-ack/);
+    assert.equal(store.files.size, 1);
+    assert.equal([...store.files.values()][0].upload.state, 'reserved');
+    store.afterWrite = undefined;
+    assert.equal((await intent(owner)).status, 503);
+    assert.match(logs.mock.calls.map(call => String(call.arguments[0])).join('\n'), /managed_storage_blocked.*operation=.*reason=database_write_failed/);
+    const recovery = mock.method(Logger.prototype, 'log', () => undefined);
+    await app.get(ManagedStorage).recover();
+    assert.match(recovery.mock.calls.map(call => String(call.arguments[0])).join('\n'), /managed_storage_recovered.*operation=recovery/);
+    assert.equal([...store.files.values()][0].upload.state, 'aborted');
+    assert.equal((await intent(owner)).status, 201);
+  });
+
+  it('7N-R3 leaves storage available after an isolated download audit failure', async () => {
+    await confirm();
+    const owner = await actor(), id = await upload(owner);
+    const persistAudit = store.logAudit.bind(store);
+    let failedEvent = 'file.download_started';
+    let completionFailed!: () => void;
+    const completion = new Promise<void>(resolve => { completionFailed = resolve; });
+    const logs = mock.method(Logger.prototype, 'error', (message: string) => {
+      if (message.includes('stage=completion')) completionFailed();
+    });
+    mock.method(store, 'logAudit', async (event: string, details: any, userId?: string, username?: string, ip?: string) => {
+      if (event === failedEvent) throw Error('private-download-audit-detail');
+      return persistAudit(event, details, userId, username, ip);
+    });
+    const denied = await owner.client.request('/download/' + id);
+    assert.equal(denied.status, 503);
+    assert.equal(denied.headers.get('content-disposition'), null);
+    assert.doesNotMatch(denied.body, /private-download-audit-detail/);
+    assert.equal(store.downloads.length, 0);
+    failedEvent = 'file.download';
+    const delivered = await owner.client.request('/download/' + id);
+    assert.equal(delivered.status, 200);
+    assert.equal(delivered.body, 'abc');
+    await within(completion, 5000, 'Completion audit failure was not recorded in diagnostics');
+    assert.doesNotMatch(JSON.stringify(logs.mock.calls.map(call => call.arguments)), /private-download-audit-detail/);
+    assert.equal((await intent(owner)).status, 201);
   });
 
   function dashboardMetric(body: string, section: string, key: string) {

@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, ForbiddenException, HttpException, Injectable, NotFoundException, OnModuleDestroy, PayloadTooLargeException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, HttpException, Injectable, Logger, NotFoundException, OnModuleDestroy, PayloadTooLargeException, ServiceUnavailableException } from '@nestjs/common';
 import { constants, promises as fs } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -13,6 +13,7 @@ import { sessionExpiry, transferLoginRequired, updateTransferSession } from '../
 import { SessionUser } from '../common/roles';
 import { UploadIntentDto, UploadPolicyDto } from './upload.dto';
 import { uploadExtension, uploadExtensions, validateUploadContent } from './upload-types';
+import type { DownloadFailure } from './download-transfer';
 import { FileProject, isProjectId, ProjectId } from '../common/projects';
 import { managedVisibility, ManagedVisibility } from '../common/file-visibility';
 const POLICY = 'managed-upload-policy', STORAGE = 'managed-storage-registration', RECYCLE_POLICY = 'managed-recycle-policy';
@@ -86,6 +87,7 @@ export interface ManagedFile {
 }
 @Injectable()
 export class ManagedStorage implements OnModuleDestroy {
+  private readonly logger = new Logger(ManagedStorage.name);
   private root?: string;
   private identity?: {
     dev: bigint;
@@ -106,14 +108,25 @@ export class ManagedStorage implements OnModuleDestroy {
     if (!this.root)
       throw new ServiceUnavailableException('Managed storage is unavailable'); return join(this.root, 'objects');
   }
-  invalidate() { this.blocked = true; }
+  noteDownloadFailure(reason: DownloadFailure) {
+    if (reason === 'transport_disconnected') {
+      this.logger.debug('managed_download_interrupted operation=download reason=transport_disconnected');
+      return;
+    }
+    this.block('download', reason);
+  }
+  private block(operation: string, reason: string) {
+    if (this.blocked) return;
+    this.blocked = true;
+    this.logger.error(`managed_storage_blocked operation=${operation} reason=${reason}`);
+  }
   private unavailable() { return new ServiceUnavailableException('Managed storage is unavailable or inconsistent. No quota or persistence fallback was used.'); }
   private async document(db: 'portal_users' | 'portal_files' | 'portal_audit', id: string) {
     try {
       return await this.database.getDocument(db, id);
     }
     catch {
-      this.blocked = true;
+      this.block('persistence', 'database_read_failed');
       throw this.unavailable();
     }
   }
@@ -122,7 +135,7 @@ export class ManagedStorage implements OnModuleDestroy {
       return await this.database.putDocument(db, doc);
     }
     catch {
-      this.blocked = true;
+      this.block('persistence', 'database_write_failed');
       throw this.unavailable();
     }
   }
@@ -431,7 +444,7 @@ export class ManagedStorage implements OnModuleDestroy {
       catch (error) {
         if (error instanceof HttpException)
           throw error;
-        this.blocked = true;
+        this.block('reservation', 'admission_unverified');
         throw this.unavailable();
       }
     });
@@ -558,7 +571,7 @@ export class ManagedStorage implements OnModuleDestroy {
     try {
       await handle.close();
     } catch (error) {
-      this.blocked = true;
+      this.block('upload', 'handle_close_failed');
       this.restartRequired = true;
       this.uncertainHandles.add(handle);
       throw error;
@@ -700,13 +713,13 @@ export class ManagedStorage implements OnModuleDestroy {
         }
       }
       catch {
-        this.blocked = true;
+        this.block('upload', 'cleanup_unverified');
       }
       if (error instanceof BadRequestException || error instanceof ConflictException || error instanceof ForbiddenException)
         throw error;
       if (cleaned && !this.blocked && req.aborted && ['ECONNRESET', 'ABORT_ERR'].includes((error as any)?.code))
         throw new BadRequestException('Upload connection closed before completion');
-      this.blocked = true;
+      this.block('upload', 'transfer_unverified');
       throw this.unavailable();
     }
     finally {
@@ -797,7 +810,7 @@ export class ManagedStorage implements OnModuleDestroy {
       try {
         await this.verifyLifecycleObject(file, action === 'restore');
       } catch {
-        this.blocked = true;
+        this.block('lifecycle', 'object_verification_failed');
         throw this.unavailable();
       }
       await this.currentSession(req, owner.id, owner.sessionVersion ?? 0);
@@ -818,7 +831,7 @@ export class ManagedStorage implements OnModuleDestroy {
         await this.checkpoint('purge-recorded', file);
         await this.finishPurge(file);
       } catch {
-        this.blocked = true;
+        this.block('lifecycle', 'purge_unverified');
         throw this.unavailable();
       }
     });
@@ -971,7 +984,7 @@ export class ManagedStorage implements OnModuleDestroy {
     } catch (error) {
       if (error instanceof HttpException) throw error;
       if (req.aborted) throw new BadRequestException('The chunk connection closed before acknowledgement');
-      if ((error as NodeJS.ErrnoException).code !== 'ENOSPC') this.blocked = true;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOSPC') this.block('resumable_upload', 'transfer_unverified');
       throw this.unavailable();
     } finally {
       clearTimeout(timer);
@@ -1073,7 +1086,7 @@ export class ManagedStorage implements OnModuleDestroy {
           await this.deliver(file);
           return this.uploadStatus(file);
         } catch (error) {
-          this.blocked = true;
+          this.block('resumable_upload', 'publication_unverified');
           throw error;
         }
       });
@@ -1323,6 +1336,10 @@ export class ManagedStorage implements OnModuleDestroy {
       }
       await this.ledger();
       this.blocked = false;
+      this.logger.log('managed_storage_recovered operation=recovery reason=reconciliation_passed');
+    }).catch(error => {
+      this.logger.error('managed_storage_recovery_failed operation=recovery reason=reconciliation_failed');
+      throw error;
     });
   }
   async onModuleDestroy() {

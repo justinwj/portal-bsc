@@ -5,6 +5,7 @@ import { isAbsolute, relative, resolve, sep } from 'path';
 import { CouchDbService, FileRecord, UserRecord } from '../common/couchdb.service';
 import { SessionUser, UserRole } from '../common/roles';
 import { ManagedStorage } from './managed-storage.service';
+import type { DownloadFailure } from './download-transfer';
 import { createHash } from 'node:crypto';
 import { ProjectId } from '../common/projects';
 import { managedVisibility, visibilityLabel } from '../common/file-visibility';
@@ -15,7 +16,9 @@ export class FilesService {
   constructor(private readonly couchDbService: CouchDbService, @Optional() private readonly managed?:ManagedStorage) {}
 
   private isManaged(file:FileRecord){return file.schemaVersion!==undefined||file.accessModel!==undefined||file._id?.startsWith('upload-');}
-  noteDownloadFailure(file:FileRecord){if(this.isManaged(file))this.managed?.invalidate();}
+  noteDownloadFailure(file: FileRecord, reason: DownloadFailure) {
+    if (this.isManaged(file)) this.managed?.noteDownloadFailure(reason);
+  }
   private presented(file:FileRecord,_user:SessionUser){return this.isManaged(file)?{...file,accessCategory:visibilityLabel(managedVisibility(file))}:file;}
   private async canRead(file: FileRecord, user: SessionUser, managedAccess?: (file: FileRecord) => Promise<boolean>) {
     if (this.isManaged(file)) return managedAccess ? managedAccess(file) : !!this.managed && this.managed.canRead(file, user);
@@ -183,7 +186,7 @@ export class FilesService {
       await this.waitForFirstRead(stream);
       return { stream, size };
     } catch (error: any) {
-      this.noteDownloadFailure(file);
+      this.noteDownloadFailure(file, 'source_verification_failed');
       if (stream) stream.destroy();
       else await handle?.close();
       if (error instanceof NotFoundException) throw error;
